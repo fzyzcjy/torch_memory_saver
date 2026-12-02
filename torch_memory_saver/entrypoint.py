@@ -12,7 +12,7 @@ import threading
 import weakref
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import Literal, Optional, Tuple
+from typing import Literal, Optional
 import torch
 from torch.torch_version import TorchVersion
 
@@ -23,15 +23,9 @@ from .utils import is_mlu, is_musa, is_xpu
 logger = logging.getLogger(__name__)
 
 _TAG_DEFAULT = "default"
-BackupMode = Literal["none", "cpu", "cpu_mmap", "disk"]
 CpuBackupBackend = Literal["mmap", "pinned"]
+BackupPolicy = Literal["every_pause", "first_pause"]
 _DISK_CONFIG_LOCK = threading.Lock()
-_BACKUP_MODES: dict[str, Tuple[bool, bool, Optional[CpuBackupBackend]]] = {
-    "none": (False, False, None),
-    "cpu": (True, False, None),
-    "cpu_mmap": (True, False, "mmap"),
-    "disk": (False, True, None),
-}
 
 
 def _validate_tag(tag: str) -> None:
@@ -70,68 +64,30 @@ def _torch_supports_detached_mempool_free() -> bool:
         return False
 
 
-def _validate_region_flags(
-    *,
-    write_once: bool,
-    enable_cpu_backup: Optional[bool],
-    enable_disk_backup: Optional[bool],
-) -> None:
-    if not isinstance(write_once, bool):
-        raise ValueError(f"write_once must be a bool, got {write_once!r}")
+def _validate_region_args(
+    enable_cpu_backup: bool,
+    enable_disk_backup: bool,
+    backup_policy: BackupPolicy,
+) -> bool:
     for flag_name, flag_val in (
         ("enable_cpu_backup", enable_cpu_backup),
         ("enable_disk_backup", enable_disk_backup),
     ):
-        if flag_val is not None and not isinstance(flag_val, bool):
+        if not isinstance(flag_val, bool):
             raise ValueError(f"{flag_name} must be a bool, got {flag_val!r}")
-
-
-def _resolve_explicit_backup(
-    backup: BackupMode,
-    enable_cpu_backup: Optional[bool],
-    enable_disk_backup: Optional[bool],
-    cpu_backup_backend: Optional[CpuBackupBackend],
-) -> Tuple[bool, bool, Optional[CpuBackupBackend]]:
-    if not isinstance(backup, str) or backup not in _BACKUP_MODES:
+    if enable_cpu_backup and enable_disk_backup:
+        raise ValueError("enable_cpu_backup and enable_disk_backup are mutually exclusive")
+    if backup_policy == "every_pause":
+        return False
+    if backup_policy != "first_pause":
         raise ValueError(
-            f"backup must be 'none', 'cpu', 'cpu_mmap', or 'disk', got {backup!r}"
+            f"backup_policy must be 'every_pause' or 'first_pause', got {backup_policy!r}"
         )
-    if enable_cpu_backup is not None or enable_disk_backup is not None:
+    if not (enable_cpu_backup or enable_disk_backup):
         raise ValueError(
-            "backup cannot be combined with enable_cpu_backup or enable_disk_backup"
+            "backup_policy='first_pause' requires enable_cpu_backup=True or enable_disk_backup=True"
         )
-    if backup == "cpu_mmap" and cpu_backup_backend is not None:
-        raise ValueError("backup='cpu_mmap' cannot be combined with cpu_backup_backend")
-    cpu, disk, forced_backend = _BACKUP_MODES[backup]
-    return cpu, disk, forced_backend or cpu_backup_backend
-
-
-def _resolve_region_backup(
-    *,
-    backup: Optional[BackupMode],
-    write_once: bool,
-    enable_cpu_backup: Optional[bool],
-    enable_disk_backup: Optional[bool],
-    cpu_backup_backend: Optional[CpuBackupBackend] = None,
-) -> Tuple[bool, bool, Optional[CpuBackupBackend]]:
-    _validate_region_flags(
-        write_once=write_once,
-        enable_cpu_backup=enable_cpu_backup,
-        enable_disk_backup=enable_disk_backup,
-    )
-    if backup is not None:
-        cpu, disk, resolved_backend = _resolve_explicit_backup(
-            backup, enable_cpu_backup, enable_disk_backup, cpu_backup_backend
-        )
-    else:
-        cpu = bool(enable_cpu_backup)
-        disk = bool(enable_disk_backup)
-        if cpu and disk:
-            raise ValueError("enable_cpu_backup and enable_disk_backup are mutually exclusive")
-        resolved_backend = cpu_backup_backend
-    if write_once and not cpu and not disk:
-        raise ValueError("write_once=True requires a CPU or disk backup target")
-    return cpu, disk, resolved_backend
+    return True
 
 
 def _require_disk_configured(cdll) -> None:
@@ -162,50 +118,46 @@ class TorchMemorySaver:
     def region(
         self,
         tag: str = _TAG_DEFAULT,
-        enable_cpu_backup: Optional[bool] = None,
-        enable_disk_backup: Optional[bool] = None,
+        enable_cpu_backup: bool = False,
+        enable_disk_backup: bool = False,
         cpu_backup_backend: Optional[CpuBackupBackend] = None,
-        *,
-        backup: Optional[BackupMode] = None,
-        write_once: bool = False,
+        backup_policy: BackupPolicy = "every_pause",
     ):
-        """Context manager for memory saving with optional tag and backup target.
+        """Context manager for memory saving with optional tag and backup policy.
 
-        `backup` selects where paused memory is saved: "none" (discard and
-        reallocate on resume), "cpu" (host shadow; "pinned" by default, or
-        "mmap" via `cpu_backup_backend`/`TMS_INIT_CPU_BACKUP_BACKEND`),
-        "cpu_mmap" (reclaimable mmap host shadow), or "disk" (Linux CUDA O_DIRECT).
-        Legacy aliases `enable_cpu_backup` and `cpu_backup_backend` match master;
-        `enable_disk_backup=True` aliases `backup="disk"` and is likewise Linux
-        CUDA O_DIRECT-only (unsupported on ROCm, XPU, MUSA, and MLU).
+        enable_disk_backup spills paused memory to files instead of a CPU
+        buffer; mutually exclusive with enable_cpu_backup. On Linux CUDA this
+        routes through O_DIRECT NUMA-bound disk offload; configure a directory
+        first via `configure_direct_disk_backup()`, `set_disk_backup_dir()`, or
+        `TMS_DISK_BACKUP_DIR` (placement is process-global, not region-scoped,
+        and must be a real disk mount). Unsupported on ROCm, XPU, MUSA, and MLU.
 
-        Setting `write_once=True` with a CPU or disk backup target keeps the
-        first pause's backup across resumes and skips D2H/disk writes on later
-        pauses (intended for frozen weights; with `hook_mode="torch"` this
-        requires PyTorch >= 2.8.0 final, and is unsupported on XPU, MUSA, MLU,
-        and legacy chunked ROCm < 7.0).
+        cpu_backup_backend selects the host shadow when enable_cpu_backup is True:
+        "pinned" (default; cudaMallocHost/hipHostMalloc/musaMallocHost) or "mmap"
+        (reclaimable RSS on CUDA/MUSA/MLU). ROCm is pinned-only. XPU uses pageable
+        malloc and does not take cpu_backup_backend.
 
-        `backup="disk"` (or `enable_disk_backup=True`) routes through Linux CUDA
-        O_DIRECT NUMA-bound disk offload; configure a directory first via
-        `configure_direct_disk_backup()`, `set_disk_backup_dir()`, or
-        `TMS_DISK_BACKUP_DIR`.
+        backup_policy controls when backups are written: "every_pause" (default)
+        writes on each pause, while "first_pause" keeps the first pause's CPU or
+        disk backup across resumes and skips D2H/disk writes on later pauses
+        (intended for frozen weights; with `hook_mode="torch"` this requires
+        PyTorch >= 2.8.0 final, and is unsupported on XPU, MUSA, MLU, and legacy
+        chunked ROCm < 7.0).
         """
         _validate_tag(tag)
-        enable_cpu_backup, enable_disk_backup, resolved_cpu_backend = _resolve_region_backup(
-            backup=backup,
-            write_once=write_once,
+        first_pause_only = _validate_region_args(
             enable_cpu_backup=enable_cpu_backup,
             enable_disk_backup=enable_disk_backup,
-            cpu_backup_backend=cpu_backup_backend,
+            backup_policy=backup_policy,
         )
-        self._validate_cpu_backup_backend(enable_cpu_backup, resolved_cpu_backend)
+        self._validate_cpu_backup_backend(enable_cpu_backup, cpu_backup_backend)
         self._ensure_initialized()
         with self._impl.region(
             tag=tag,
             enable_cpu_backup=enable_cpu_backup,
             enable_disk_backup=enable_disk_backup,
-            cpu_backup_backend=resolved_cpu_backend,
-            write_once=write_once,
+            cpu_backup_backend=cpu_backup_backend,
+            first_pause_only=first_pause_only,
         ):
             yield
 
@@ -358,7 +310,7 @@ class TorchMemorySaver:
                 f"cpu_backup_backend must be 'pinned', 'mmap', or None, got {cpu_backup_backend!r}"
             )
         if not enable_cpu_backup:
-            raise ValueError("cpu_backup_backend requires enable_cpu_backup=True or backup='cpu'")
+            raise ValueError("cpu_backup_backend requires enable_cpu_backup=True")
         if is_xpu():
             raise ValueError(
                 "cpu_backup_backend is not supported on XPU; host shadows use malloc"
@@ -408,7 +360,7 @@ class _TorchMemorySaverImpl:
 
         pool_factory = lambda: self._device_module.MemPool(allocator=self._hook_util.get_allocator())
         self._mem_pools: defaultdict = defaultdict(pool_factory)
-        self._write_once_pools: defaultdict = defaultdict(pool_factory)
+        self._first_pause_pools: defaultdict = defaultdict(pool_factory)
         if self._is_musa:
             # MusaMemPool.use() temporarily replaces the process-global
             # empty_cache, so overlapping disable() scopes are unsupported.
@@ -427,7 +379,7 @@ class _TorchMemorySaverImpl:
 
     def _clear_all_pools(self) -> None:
         self._mem_pools.clear()
-        self._write_once_pools.clear()
+        self._first_pause_pools.clear()
 
     def _check_disk_capabilities(self) -> None:
         if (
@@ -441,33 +393,33 @@ class _TorchMemorySaverImpl:
                 "TorchMemorySaver direct disk backup is only supported on Linux CUDA."
             )
 
-    def _check_write_once_capabilities(self) -> None:
-        if not self._binary_wrapper.cdll.tms_supports_write_once():
+    def _check_first_pause_capabilities(self) -> None:
+        if not self._binary_wrapper.cdll.tms_supports_first_pause_only():
             raise NotImplementedError(
-                "TorchMemorySaver write_once is not supported on this backend."
+                "TorchMemorySaver backup_policy='first_pause' is not supported on this backend."
             )
         if self._hook_mode == "torch" and not _torch_supports_detached_mempool_free():
             raise NotImplementedError(
-                "TorchMemorySaver write_once with hook_mode='torch' requires "
+                "TorchMemorySaver backup_policy='first_pause' with hook_mode='torch' requires "
                 "PyTorch >= 2.8.0 final (excluding 2.8.0 prereleases)."
             )
 
-    def _check_region_capabilities(self, enable_disk_backup: bool, write_once: bool) -> None:
+    def _check_region_capabilities(self, enable_disk_backup: bool, first_pause_only: bool) -> None:
         if enable_disk_backup:
             self._check_disk_capabilities()
-        if getattr(_THREAD_STATE, "active_write_once_depth", 0) > 0:
+        if getattr(_THREAD_STATE, "active_first_pause_depth", 0) > 0:
             raise RuntimeError(
-                "Cannot nest a region() inside an active write_once=True region; "
-                "exit the write_once region first."
+                "Cannot nest a region() inside an active backup_policy='first_pause' region; "
+                "exit the first_pause region first."
             )
-        if write_once:
-            self._check_write_once_capabilities()
-        if write_once and (
+        if first_pause_only:
+            self._check_first_pause_capabilities()
+        if first_pause_only and (
             getattr(_THREAD_STATE, "active_region_depth", 0) > 0
             or getattr(_THREAD_STATE, "active_disable_depth", 0) > 0
         ):
             raise RuntimeError(
-                "Cannot nest a write_once=True region inside an active region() or disable(); "
+                "Cannot nest a backup_policy='first_pause' region inside an active region() or disable(); "
                 "exit the outer scope first."
             )
 
@@ -478,11 +430,11 @@ class _TorchMemorySaverImpl:
         enable_cpu_backup: bool,
         enable_disk_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
-        write_once: bool = False,
+        first_pause_only: bool = False,
     ):
         if is_mlu():
             _sanity_checks()
-        self._check_region_capabilities(enable_disk_backup, write_once)
+        self._check_region_capabilities(enable_disk_backup, first_pause_only)
         cdll = self._binary_wrapper.cdll
         if enable_disk_backup:
             _require_disk_configured(cdll)
@@ -504,7 +456,7 @@ class _TorchMemorySaverImpl:
             device,
         )
         with _TorchMemorySaverImpl._region_pause_lock:
-            pools = self._write_once_pools if write_once else self._mem_pools
+            pools = self._first_pause_pools if first_pause_only else self._mem_pools
             mem_pool = pools[key]
             if mem_pool in self._active_mem_pools:
                 raise RuntimeError(
@@ -520,7 +472,7 @@ class _TorchMemorySaverImpl:
                     enable_cpu_backup=enable_cpu_backup,
                     enable_disk_backup=enable_disk_backup,
                     cpu_backup_backend=cpu_backup_backend,
-                    write_once=write_once,
+                    first_pause_only=first_pause_only,
                 ):
                     yield
         finally:
@@ -588,10 +540,10 @@ class _TorchMemorySaverImpl:
         enable_cpu_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
     ):
-        if getattr(_THREAD_STATE, "active_write_once_depth", 0) > 0:
+        if getattr(_THREAD_STATE, "active_first_pause_depth", 0) > 0:
             raise RuntimeError(
-                "Cannot capture a cuda_graph() inside an active write_once=True region; "
-                "exit the write_once region first."
+                "Cannot capture a cuda_graph() inside an active backup_policy='first_pause' region; "
+                "exit the first_pause region first."
             )
         assert self._hook_mode == "preload", "Only hook_mode=preload supports pauseable CUDA Graph currently"
         if is_mlu():
@@ -619,7 +571,7 @@ class _TorchMemorySaverImpl:
         enable_cpu_backup: bool,
         cpu_backup_backend: Optional[CpuBackupBackend],
         enable_disk_backup: bool = False,
-        write_once: bool = False,
+        first_pause_only: bool = False,
     ):
         cdll = self._binary_wrapper.cdll
         orig_tag_bytes = cdll.tms_get_current_tag()
@@ -627,7 +579,7 @@ class _TorchMemorySaverImpl:
         orig_enable_cpu_backup = cdll.tms_get_enable_cpu_backup()
         orig_cpu_backup_backend_bytes = cdll.tms_get_cpu_backup_backend()
         orig_enable_disk_backup = cdll.tms_get_enable_disk_backup()
-        orig_write_once = cdll.tms_get_write_once()
+        orig_first_pause_only = cdll.tms_get_first_pause_only()
         expected_cpu_backup_backend = (
             cpu_backup_backend or orig_cpu_backup_backend_bytes.decode("utf-8")
         )
@@ -638,25 +590,25 @@ class _TorchMemorySaverImpl:
             enable_cpu_backup=enable_cpu_backup,
             cpu_backup_backend=cpu_backup_backend,
             enable_disk_backup=enable_disk_backup,
-            write_once=write_once,
+            first_pause_only=first_pause_only,
         )
 
         prev_depth = getattr(_THREAD_STATE, "active_region_depth", 0)
-        prev_wo_depth = getattr(_THREAD_STATE, "active_write_once_depth", 0)
+        prev_fp_depth = getattr(_THREAD_STATE, "active_first_pause_depth", 0)
         _THREAD_STATE.active_region_depth = prev_depth + 1
-        if write_once:
-            _THREAD_STATE.active_write_once_depth = prev_wo_depth + 1
+        if first_pause_only:
+            _THREAD_STATE.active_first_pause_depth = prev_fp_depth + 1
         try:
             yield
         finally:
             _THREAD_STATE.active_region_depth = prev_depth
-            _THREAD_STATE.active_write_once_depth = prev_wo_depth
+            _THREAD_STATE.active_first_pause_depth = prev_fp_depth
             try:
                 actual_interesting = cdll.tms_get_interesting_region()
                 actual_cpu = cdll.tms_get_enable_cpu_backup()
                 actual_cpu_backend = cdll.tms_get_cpu_backup_backend().decode("utf-8")
                 actual_disk = cdll.tms_get_enable_disk_backup()
-                actual_write_once = cdll.tms_get_write_once()
+                actual_first_pause_only = cdll.tms_get_first_pause_only()
                 actual_tag = cdll.tms_get_current_tag().decode("utf-8")
             finally:
                 # Restore native TLS unconditionally before exit checks can raise AssertionError.
@@ -665,20 +617,20 @@ class _TorchMemorySaverImpl:
                 cdll.tms_set_enable_cpu_backup(orig_enable_cpu_backup)
                 cdll.tms_set_cpu_backup_backend(orig_cpu_backup_backend_bytes)
                 cdll.tms_set_enable_disk_backup(orig_enable_disk_backup)
-                cdll.tms_set_write_once(orig_write_once)
+                cdll.tms_set_first_pause_only(orig_first_pause_only)
             assert actual_interesting
             assert actual_cpu == enable_cpu_backup
             assert actual_cpu_backend == expected_cpu_backup_backend
             assert actual_disk == enable_disk_backup
-            assert actual_write_once == write_once
+            assert actual_first_pause_only == first_pause_only
             assert actual_tag == tag
 
     @contextmanager
     def disable(self, dispose_mem_pool_after_use: bool = True):
-        if getattr(_THREAD_STATE, "active_write_once_depth", 0) > 0:
+        if getattr(_THREAD_STATE, "active_first_pause_depth", 0) > 0:
             raise RuntimeError(
-                "Cannot use TorchMemorySaver.disable() inside an active write_once=True region; "
-                "exit the write_once region first."
+                "Cannot use TorchMemorySaver.disable() inside an active backup_policy='first_pause' region; "
+                "exit the first_pause region first."
             )
         if self._is_xpu:
             raise NotImplementedError(
@@ -753,12 +705,12 @@ class _TorchMemorySaverImpl:
         finally:
             self._musa_disable_lock.release()
 
-    def _matching_write_once_pools(self, tag: Optional[str]) -> list[tuple[object, tuple]]:
+    def _matching_first_pause_pools(self, tag: Optional[str]) -> list[tuple[object, tuple]]:
         my_binary = self._binary_wrapper._resolved_binary_path
         matches = []
         for inst in self._instances:
             if inst._binary_wrapper._resolved_binary_path == my_binary:
-                for key in inst._write_once_pools:
+                for key in inst._first_pause_pools:
                     if not tag or key[0] == tag:
                         matches.append((inst, key))
         return matches
@@ -767,10 +719,10 @@ class _TorchMemorySaverImpl:
         if tag is not None:
             _validate_tag(tag)
         with _TorchMemorySaverImpl._region_pause_lock:
-            matching_keys = self._matching_write_once_pools(tag)
+            matching_keys = self._matching_first_pause_pools(tag)
             if matching_keys and _TorchMemorySaverImpl._active_scopes > 0:
                 raise RuntimeError(
-                    "Cannot pause() a write_once region while another region(), disable(), "
+                    "Cannot pause() a backup_policy='first_pause' region while another region(), disable(), "
                     "or cuda_graph() scope is active; exit active scopes first."
                 )
             self._sync_affected_devices(tag)
@@ -783,7 +735,7 @@ class _TorchMemorySaverImpl:
                     "retained. Retry after resolving the failure."
                 )
             for inst, key in matching_keys:
-                inst._write_once_pools.pop(key, None)
+                inst._first_pause_pools.pop(key, None)
 
     def resume(self, tag: Optional[str]):
         tag_bytes = tag.encode("utf-8") if tag else None

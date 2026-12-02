@@ -82,7 +82,7 @@ torch_memory_saver.resume()
 assert tensor1[0] == 42, "content is kept unchanged"
 ```
 
-The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA/MLU users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. Both backends release mutable (`write_once=False`) host shadows on resume unless `retain_cpu_backup` is enabled.
+The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA/MLU users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. Both backends release mutable (`backup_policy="every_pause"`) host shadows on resume unless `retain_cpu_backup` is enabled.
 
 ```python
 with torch_memory_saver.region(enable_cpu_backup=True, cpu_backup_backend="mmap"):
@@ -104,25 +104,25 @@ Set `TMS_RETAIN_CPU_BACKUP=1` before process startup to enable the same policy,
 including for preload mode. Retention needs CUDA, MUSA, MLU or ROCm 7+ and can consume host RAM
 equal to the backed-up allocations. While enabled, `get_cpu_backup` continues
 to expose the retained backup after resume. Without retention on CUDA, MUSA, MLU or ROCm 7+,
-`get_cpu_backup` for mutable (`write_once=False`) allocations is only valid while
-paused; `write_once=True` CPU backups stay retained across resume until freed.
+`get_cpu_backup` for mutable (`backup_policy="every_pause"`) allocations is only valid while
+paused; `backup_policy="first_pause"` CPU backups stay retained across resume until freed.
 
-The resume-time release policy applies only to mutable (`write_once=False`) CPU backups; `write_once=True` CPU backups always stay retained across `resume()` until the allocation is freed. Setting `retain_cpu_backup` to `False` does not eagerly free active mutable backups; they are released on a later non-retaining `resume()`, when the allocation is freed, or when the process exits.
+The resume-time release policy applies only to mutable (`backup_policy="every_pause"`) CPU backups; `backup_policy="first_pause"` CPU backups always stay retained across `resume()` until the allocation is freed. Setting `retain_cpu_backup` to `False` does not eagerly free active mutable backups; they are released on a later non-retaining `resume()`, when the allocation is freed, or when the process exits.
 
-### Direct Disk Backup and Write-Once Regions
+### Direct Disk Backup and `backup_policy="first_pause"`
 
-Pass `backup="none"` (default), `"cpu"`, `"cpu_mmap"`, or `"disk"` to `region()`, and set `write_once=True` on CPU or disk regions for frozen weights so only the first `pause()` writes the backup while later pauses skip redundant copies:
+Pass `enable_disk_backup=True` (mutually exclusive with `enable_cpu_backup=True`) for Linux CUDA `O_DIRECT` disk offload, and set `backup_policy="first_pause"` (default `"every_pause"`) on CPU or disk regions for frozen weights so only the first `pause()` writes the backup while later pauses skip redundant copies:
 
 ```python
 torch_memory_saver.configure_direct_disk_backup("/mnt/nvme/tms_spill")
 
-with torch_memory_saver.region(tag="frozen", backup="disk", write_once=True):
+with torch_memory_saver.region(tag="frozen", enable_disk_backup=True, backup_policy="first_pause"):
     frozen_weights = torch.empty((1024, 1024), device="cuda")
 ```
 
-- `backup` cannot be combined with `enable_cpu_backup` or `enable_disk_backup`, and `backup="cpu_mmap"` cannot be combined with `cpu_backup_backend`.
-- `write_once=True` regions must exit before `pause()`, cannot nest with `region()`, `disable()`, or `cuda_graph()`, and require PyTorch `>= 2.8.0` in `hook_mode="torch"` (unsupported on XPU, MUSA, MLU, and ROCm `< 7.0`).
-- `backup="disk"` (and its legacy alias `enable_disk_backup=True`) requires Linux CUDA on a non-`tmpfs`/`ramfs` filesystem supporting `STATX_DIOALIGN` (no buffered fallback on ROCm, XPU, MUSA, or MLU). Configure a directory first via `configure_direct_disk_backup(path, numa_node=None)`, `set_disk_backup_dir(path)`, or `TMS_DISK_BACKUP_DIR`; placement is process-wide immutable once configured. Spill files live in per-process `pid_<pid>_<id>/slot_<n>.bin` subdirectories, open only during transfers (`O_DIRECT | O_CLOEXEC`), release on `resume()` for mutable allocations or `free()`/`exit` for `write_once`, and stale crash directories can be purged offline (when no other process is using `path`) via `clear_disk_backup_dir(path)`.
+- `enable_cpu_backup` and `enable_disk_backup` are mutually exclusive, `cpu_backup_backend` requires `enable_cpu_backup=True`, and `backup_policy="first_pause"` requires `enable_cpu_backup=True` or `enable_disk_backup=True`.
+- `backup_policy="first_pause"` regions must exit before `pause()`, cannot nest with `region()`, `disable()`, or `cuda_graph()`, and require PyTorch `>= 2.8.0` in `hook_mode="torch"` (unsupported on XPU, MUSA, MLU, and ROCm `< 7.0`).
+- `enable_disk_backup=True` requires Linux CUDA on a non-`tmpfs`/`ramfs` filesystem supporting `STATX_DIOALIGN` (no buffered fallback on ROCm, XPU, MUSA, or MLU). Configure a directory first via `configure_direct_disk_backup(path, numa_node=None)`, `set_disk_backup_dir(path)`, or `TMS_DISK_BACKUP_DIR`; placement is process-wide immutable once configured. Spill files live in per-process `pid_<pid>_<id>/slot_<n>.bin` subdirectories, open only during transfers (`O_DIRECT | O_CLOEXEC`), release on `resume()` for mutable allocations or `free()`/`exit` for `backup_policy="first_pause"`, and stale crash directories can be purged offline (when no other process is using `path`) via `clear_disk_backup_dir(path)`.
 
 ### Hook Modes
 

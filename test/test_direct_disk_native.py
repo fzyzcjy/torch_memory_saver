@@ -125,30 +125,37 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
     from torch_memory_saver.binary_wrapper import _setup_function_signatures
     from torch_memory_saver.entrypoint import (
         TorchMemorySaver,
-        _resolve_region_backup,
         _torch_supports_detached_mempool_free,
+        _validate_region_args,
     )
 
-    assert _resolve_region_backup(
-        backup="cpu_mmap", write_once=True,
-        enable_cpu_backup=None, enable_disk_backup=None,
-    ) == (True, False, "mmap")
-    assert _resolve_region_backup(
-        backup=None, write_once=True,
-        enable_cpu_backup=None, enable_disk_backup=True,
-    ) == (False, True, None)
+    assert _validate_region_args(
+        enable_cpu_backup=False, enable_disk_backup=False, backup_policy="every_pause"
+    ) is False
+    assert _validate_region_args(
+        enable_cpu_backup=True, enable_disk_backup=False, backup_policy="first_pause"
+    ) is True
+    assert _validate_region_args(
+        enable_cpu_backup=False, enable_disk_backup=True, backup_policy="first_pause"
+    ) is True
 
     tms = TorchMemorySaver()
-    with pytest.raises(TypeError):
-        with tms.region(readonly_disk_backup=True):
-            pass
-    for bad_kwargs in (
-        dict(backup="invalid"),
-        dict(backup="cpu_mmap", cpu_backup_backend="pinned"),
-        dict(backup="cpu", enable_cpu_backup=True),
+    for bad_kwarg in (
+        dict(backup="cpu"),
         dict(write_once=True),
-        dict(backup="none", write_once=True),
-        dict(backup="cpu", write_once="false"),
+        dict(readonly_disk_backup=True),
+    ):
+        with pytest.raises(TypeError):
+            with tms.region(**bad_kwarg):
+                pass
+    for bad_kwargs in (
+        dict(enable_cpu_backup=True, enable_disk_backup=True),
+        dict(enable_cpu_backup="true"),
+        dict(enable_disk_backup=1),
+        dict(backup_policy="invalid"),
+        dict(backup_policy=True),
+        dict(backup_policy="first_pause"),
+        dict(enable_disk_backup=True, cpu_backup_backend="mmap"),
         dict(tag="bad\x00tag"),
     ):
         with pytest.raises(ValueError):
@@ -202,7 +209,7 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
         "tms_set_enable_cpu_backup", "tms_get_enable_cpu_backup",
         "tms_set_cpu_backup_backend", "tms_get_cpu_backup_backend",
         "tms_set_enable_disk_backup", "tms_get_enable_disk_backup",
-        "tms_set_write_once", "tms_get_write_once", "tms_supports_write_once",
+        "tms_set_first_pause_only", "tms_get_first_pause_only", "tms_supports_first_pause_only",
         "tms_set_disk_backup_dir", "tms_set_disk_backup_dir_checked",
         "tms_configure_direct_disk_backup", "tms_get_disk_backup_info",
         "tms_pause", "tms_resume", "tms_affected_devices",
@@ -211,7 +218,7 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
     )
     with pytest.raises(AttributeError):
         _setup_function_signatures(
-            SimpleNamespace(**{name: SimpleNamespace() for name in req_symbols if name != "tms_set_write_once"})
+            SimpleNamespace(**{name: SimpleNamespace() for name in req_symbols if name != "tms_set_first_pause_only"})
         )
 
 

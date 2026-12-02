@@ -137,11 +137,11 @@ def _run(device: str):
     assert info["padded_read_bytes"] - initial["padded_read_bytes"] == 3 * active_padded
     assert len(slot_padded_sizes) == 1
 
-    # Nested mutable region and disable() must not reuse an outer backup="none" pool block.
-    with torch_memory_saver.region(tag="nest_outer_none", backup="none"):
+    # Nested mutable region and disable() must not reuse an outer unbacked pool block.
+    with torch_memory_saver.region(tag="nest_outer_none", enable_disk_backup=False):
         discarded = torch.full((4096,), 5.0, dtype=torch.float32, device=device)
         del discarded
-        with torch_memory_saver.region(tag="nest_inner_disk", backup="disk"):
+        with torch_memory_saver.region(tag="nest_inner_disk", enable_disk_backup=True):
             inner_disk_t = torch.full((4096,), 31.0, dtype=torch.float32, device=device)
         with torch_memory_saver.disable():
             disabled_t = torch.full((4096,), 77.0, dtype=torch.float32, device=device)
@@ -193,13 +193,17 @@ def run_auto_numa_and_multi_instance(hook_mode: str):
 
         if hook_mode == "torch" and not _torch_supports_detached_mempool_free():
             try:
-                with torch_memory_saver.region(tag="ro_unsupported", backup="disk", write_once=True):
+                with torch_memory_saver.region(
+                    tag="ro_unsupported", enable_disk_backup=True, backup_policy="first_pause"
+                ):
                     pass
             except NotImplementedError:
                 return
-            raise AssertionError("expected NotImplementedError for write_once in torch mode < 2.8")
+            raise AssertionError("expected NotImplementedError for first_pause in torch mode < 2.8")
 
-        with torch_memory_saver.region(tag="ro_open", backup="disk", write_once=True):
+        with torch_memory_saver.region(
+            tag="ro_open", enable_disk_backup=True, backup_policy="first_pause"
+        ):
             open_ro = torch.empty((1024,), dtype=torch.float32, device="cuda")
             for bad_pause in (
                 lambda: torch_memory_saver.pause(),
@@ -211,27 +215,31 @@ def run_auto_numa_and_multi_instance(hook_mode: str):
                 except RuntimeError:
                     pass
                 else:
-                    raise AssertionError("pause() succeeded inside an open write_once region")
-        with torch_memory_saver.region(tag="mut_scope", backup="disk"):
+                    raise AssertionError("pause() succeeded inside an open first_pause region")
+        with torch_memory_saver.region(tag="mut_scope", enable_disk_backup=True):
             try:
                 torch_memory_saver.pause("ro_open")
             except RuntimeError:
                 pass
             else:
-                raise AssertionError("pause(write_once) succeeded while another scope was active")
+                raise AssertionError("pause(first_pause) succeeded while another scope was active")
         del open_ro
         empty_cache()
 
         ro_new_oracle = torch.randn((512, 1024), dtype=torch.float32)
-        ro_legacy_oracle = torch.randn((256, 1024), dtype=torch.float32)
+        ro_second_oracle = torch.randn((256, 1024), dtype=torch.float32)
         rw_initial = torch.full((256, 1024), 3.0, dtype=torch.float32)
         rw_updated = torch.full((256, 1024), 7.0, dtype=torch.float32)
 
-        with torch_memory_saver.region(tag="ro_new", backup="disk", write_once=True):
+        with torch_memory_saver.region(
+            tag="ro_new", enable_disk_backup=True, backup_policy="first_pause"
+        ):
             ro_new = ro_new_oracle.to("cuda")
-        with tms2.region(tag="ro_legacy", enable_disk_backup=True, write_once=True):
-            ro_legacy = ro_legacy_oracle.to("cuda")
-        with tms2.region(tag="rw", backup="disk"):
+        with tms2.region(
+            tag="ro_second", enable_disk_backup=True, backup_policy="first_pause"
+        ):
+            ro_second = ro_second_oracle.to("cuda")
+        with tms2.region(tag="rw", enable_disk_backup=True):
             rw = rw_initial.to("cuda")
 
         torch_memory_saver.pause()
@@ -239,30 +247,30 @@ def run_auto_numa_and_multi_instance(hook_mode: str):
         assert len(os.listdir(p1["process_directory"])) == p1["active_slots"] >= 3
         torch_memory_saver.resume()
         assert torch.equal(ro_new.cpu(), ro_new_oracle)
-        assert torch.equal(ro_legacy.cpu(), ro_legacy_oracle)
+        assert torch.equal(ro_second.cpu(), ro_second_oracle)
         assert torch.equal(rw.cpu(), rw_initial)
 
         ro_new.fill_(999.0)
-        ro_legacy.fill_(888.0)
+        ro_second.fill_(888.0)
         rw.copy_(rw_updated.to("cuda"))
         torch_memory_saver.pause()
         p2 = torch_memory_saver.get_disk_backup_info()
         assert p2["readonly_skipped_pauses"] >= 2
-        assert p2["readonly_skipped_write_bytes"] >= (ro_new.numel() + ro_legacy.numel()) * 4
+        assert p2["readonly_skipped_write_bytes"] >= (ro_new.numel() + ro_second.numel()) * 4
         assert (p2["logical_write_bytes"] - p1["logical_write_bytes"]) < (p1["logical_write_bytes"] - info1["logical_write_bytes"])
         torch_memory_saver.resume()
         assert torch.equal(ro_new.cpu(), ro_new_oracle)
-        assert torch.equal(ro_legacy.cpu(), ro_legacy_oracle)
+        assert torch.equal(ro_second.cpu(), ro_second_oracle)
         assert torch.equal(rw.cpu(), rw_updated)
-        del ro_new, ro_legacy, rw
+        del ro_new, ro_second, rw
         gc.collect()
         empty_cache()
 
-        # Same-tag write_once reuse + slot reclamation on del + empty_cache().
+        # Same-tag first_pause reuse + slot reclamation on del + empty_cache().
         baseline = torch_memory_saver.get_disk_backup_info()
         for cycle in range(2):
             oracle = torch.full((256, 1024), float(11 + cycle), dtype=torch.float32)
-            with tms2.region(tag="ro_reuse", backup="disk", write_once=True):
+            with tms2.region(tag="ro_reuse", enable_disk_backup=True, backup_policy="first_pause"):
                 t = oracle.to("cuda")
             torch_memory_saver.pause("ro_reuse")
             torch_memory_saver.resume("ro_reuse")
@@ -277,7 +285,9 @@ def run_auto_numa_and_multi_instance(hook_mode: str):
         if torch.cuda.device_count() >= 2:
             cross_oracle = torch.full((64, 64), 97.0, dtype=torch.float32)
             with torch.cuda.device(1):
-                with torch_memory_saver.region(tag="ro_cross_dev", backup="disk", write_once=True):
+                with torch_memory_saver.region(
+                    tag="ro_cross_dev", enable_disk_backup=True, backup_policy="first_pause"
+                ):
                     cross_ro = cross_oracle.to("cuda:1")
             torch_memory_saver.pause("ro_cross_dev")
             torch_memory_saver.resume("ro_cross_dev")
@@ -306,7 +316,7 @@ import gc, os, torch
 from torch_memory_saver import torch_memory_saver
 torch_memory_saver.hook_mode = {hook_mode!r}
 oracle = torch.arange(1024, dtype=torch.float32)
-with torch_memory_saver.region(tag="env", backup="disk"):
+with torch_memory_saver.region(tag="env", enable_disk_backup=True):
     t = oracle.to("cuda")
 assert torch_memory_saver.get_disk_backup_info()["direct"] is True
 torch_memory_saver.pause()
@@ -326,7 +336,7 @@ import os, torch
 from torch_memory_saver import torch_memory_saver
 torch_memory_saver.hook_mode = {hook_mode!r}
 torch_memory_saver.set_disk_backup_dir({d_set!r})
-with torch_memory_saver.region(tag="exit", backup="disk"):
+with torch_memory_saver.region(tag="exit", enable_disk_backup=True):
     _t = torch.full((4096,), 9, dtype=torch.uint8, device="cuda")
 torch_memory_saver.pause()
 assert torch_memory_saver.get_disk_backup_info()["active_slots"] >= 1
@@ -343,7 +353,7 @@ import torch
 from torch_memory_saver import torch_memory_saver
 torch_memory_saver.hook_mode = {hook_mode!r}
 try:
-    with torch_memory_saver.region(backup="disk"):
+    with torch_memory_saver.region(enable_disk_backup=True):
         _ = torch.empty((1024,), device="cuda")
 except RuntimeError as exc:
     assert "configure disk backup first" in str(exc), str(exc)

@@ -80,16 +80,16 @@ cudaError_t TorchMemorySaver::malloc(
     const bool enable_cpu_backup,
     const CpuBackupKind cpu_backup_kind,
     const bool enable_disk_backup,
-    const bool write_once) {
+    const bool first_pause_only) {
     // Enforce here, not only in the Python layer: an assert is stripped under
     // python -O and bypassed by direct C-API / env-var use.
-    SIMPLE_CHECK(!write_once || enable_cpu_backup || enable_disk_backup,
-                 "write_once requires enable_cpu_backup or enable_disk_backup");
+    SIMPLE_CHECK(!first_pause_only || enable_cpu_backup || enable_disk_backup,
+                 "backup_policy='first_pause' requires enable_cpu_backup or enable_disk_backup");
     SIMPLE_CHECK(!(enable_cpu_backup && enable_disk_backup),
                  "cpu_backup and disk_backup are mutually exclusive");
 #if TMS_ROCM_LEGACY_CHUNKED
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on the ROCm 6.x legacy chunked path");
-    SIMPLE_CHECK(!write_once, "write_once is not supported on the ROCm 6.x legacy chunked path");
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on the ROCm 6.x legacy chunked path");
     return ROCmHIPImplementation::rocm_malloc(
         ptr,
         device,
@@ -102,7 +102,7 @@ cudaError_t TorchMemorySaver::malloc(
 
 #elif defined(USE_XPU)
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on Intel XPU");
-    SIMPLE_CHECK(!write_once, "write_once is not supported on Intel XPU");
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on Intel XPU");
     return XPUImplementation::xpu_malloc(ptr, device, raw_size, tag, enable_cpu_backup, allocation_metadata_, allocator_metadata_mutex_);
 
 #else
@@ -110,7 +110,7 @@ cudaError_t TorchMemorySaver::malloc(
     SIMPLE_CHECK(!enable_disk_backup, "direct disk backup requires Linux CUDA");
 #endif
 #if defined(USE_MUSA) || defined(USE_MLU)
-    SIMPLE_CHECK(!write_once, "write_once is not supported on MUSA or MLU");
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on MUSA or MLU");
 #endif
     if (enable_disk_backup) {
         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
@@ -151,7 +151,7 @@ cudaError_t TorchMemorySaver::malloc(
                 raw_size, device, tag, AllocationState::ACTIVE,
                 enable_cpu_backup, CpuBackupSlot{cpu_backup_kind, nullptr, 0},
                 enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle,
-                write_once}
+                first_pause_only}
         );
     }
 
@@ -279,17 +279,17 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
         }
 
         if (metadata.enable_cpu_backup) {
-            if (metadata.write_once && metadata.cpu_backup.data != nullptr) {
+            if (metadata.first_pause_only && metadata.cpu_backup.data != nullptr) {
                 SIMPLE_CHECK(metadata.cpu_backup.size == metadata.raw_size,
-                             "write_once cpu_backup slot size mismatch on skip");
+                             "first_pause cpu_backup slot size mismatch on skip");
             } else {
                 ScopedCudaDevice dev_guard(metadata.device);
                 cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
-            if (metadata.write_once && metadata.disk.populated) {
+            if (metadata.first_pause_only && metadata.disk.populated) {
                 SIMPLE_CHECK(!metadata.disk.path.empty() && metadata.disk.logical_bytes == metadata.raw_size,
-                             "write_once disk slot state mismatch on skip");
+                             "first_pause disk slot state mismatch on skip");
                 disk_backend_.record_readonly_skip(metadata.raw_size);
             } else {
                 ScopedCudaDevice dev_guard(metadata.device);
@@ -368,7 +368,7 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
                 cpu_backuper::onload(
                     ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
             }
-            if (!retain_cpu_backup && !metadata.write_once) {
+            if (!retain_cpu_backup && !metadata.first_pause_only) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
@@ -376,7 +376,7 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
                 ScopedCudaDevice dev_guard(metadata.device);
                 disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
             }
-            if (!metadata.write_once) {
+            if (!metadata.first_pause_only) {
                 disk_backend_.release(metadata.disk);
             }
         }

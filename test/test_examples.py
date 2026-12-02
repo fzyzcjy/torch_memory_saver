@@ -154,11 +154,11 @@ def test_disk_backup_env_and_set_dir_auto_configure(hook_mode):
 @_skip_on_musa
 @pytest.mark.skipif(
     is_mlu() or (torch.version.hip is not None and int(torch.version.hip.split(".", 1)[0]) < 7),
-    reason="write_once requires CUDA or ROCm >= 7.0",
+    reason="backup_policy='first_pause' requires CUDA or ROCm >= 7.0",
 )
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
-def test_cpu_backup_write_once(hook_mode):
-    _test_core(cpu_backup.run_write_once, hook_mode=hook_mode)
+def test_cpu_backup_first_pause(hook_mode):
+    _test_core(cpu_backup.run_backup_policy_first_pause, hook_mode=hook_mode)
 
 
 @_skip_on_xpu

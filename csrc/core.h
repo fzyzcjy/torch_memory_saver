@@ -49,8 +49,8 @@ struct AllocationMetadata {
     size_t allocation_size;
     CUmemGenericAllocationHandle allocHandle;
 #endif
-    // Write-once backup (CPU or disk): first pause writes; later pauses skip copy/write.
-    bool write_once = false;
+    // First-pause-only backup (CPU or disk): first pause writes; later pauses skip copy/write.
+    bool first_pause_only = false;
 };
 
 class TMS_HIDDEN TorchMemorySaver {
@@ -65,7 +65,7 @@ public:
         bool enable_cpu_backup,
         CpuBackupKind cpu_backup_kind,
         bool enable_disk_backup,
-        bool write_once = false);
+        bool first_pause_only = false);
     cudaError_t free(void *ptr);
 
     cudaError_t pause(const std::string& tag);

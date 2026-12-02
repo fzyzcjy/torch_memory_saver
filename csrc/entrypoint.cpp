@@ -55,12 +55,12 @@ public:
         enable_disk_backup_ = value;
     }
 
-    bool write_once() const {
-        return write_once_;
+    bool first_pause_only() const {
+        return first_pause_only_;
     }
 
-    void set_write_once(bool value) {
-        write_once_ = value;
+    void set_first_pause_only(bool value) {
+        first_pause_only_ = value;
     }
 
 private:
@@ -69,7 +69,7 @@ private:
     CpuBackupKind cpu_backup_kind_ = cpu_backup_kind_from_str(
         std::getenv("TMS_INIT_CPU_BACKUP_BACKEND"));
     std::optional<bool> enable_disk_backup_;
-    bool write_once_ = false;
+    bool first_pause_only_ = false;
 };
 static thread_local ThreadLocalConfig thread_local_config;
 
@@ -86,7 +86,7 @@ cudaError_t cudaMalloc(void **ptr, size_t size) {
         return TorchMemorySaver::instance().malloc(
             ptr, CUDAUtils::cu_ctx_get_device(), size, thread_local_config.current_tag_,
             thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-            thread_local_config.enable_disk_backup(), thread_local_config.write_once());
+            thread_local_config.enable_disk_backup(), thread_local_config.first_pause_only());
     } else {
         return APIForwarder::call_real_cuda_malloc(ptr, size);
     }
@@ -110,7 +110,7 @@ void *tms_torch_malloc(ssize_t size, int device, cudaStream_t stream) {
     CUDA_ERROR_CHECK(TorchMemorySaver::instance().malloc(
         &ptr, CUDAUtils::cu_device_get(device), size, thread_local_config.current_tag_,
         thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-        thread_local_config.enable_disk_backup(), thread_local_config.write_once()));
+        thread_local_config.enable_disk_backup(), thread_local_config.first_pause_only()));
     return ptr;
 }
 
@@ -169,15 +169,15 @@ void tms_set_enable_disk_backup(bool enable_disk_backup) {
     thread_local_config.set_enable_disk_backup(enable_disk_backup);
 }
 
-bool tms_get_write_once() {
-    return thread_local_config.write_once();
+bool tms_get_first_pause_only() {
+    return thread_local_config.first_pause_only();
 }
 
-void tms_set_write_once(bool write_once) {
-    thread_local_config.set_write_once(write_once);
+void tms_set_first_pause_only(bool first_pause_only) {
+    thread_local_config.set_first_pause_only(first_pause_only);
 }
 
-bool tms_supports_write_once() {
+bool tms_supports_first_pause_only() {
 #if TMS_ROCM_LEGACY_CHUNKED || defined(USE_XPU) || defined(USE_MUSA) || defined(USE_MLU)
     return false;
 #else
