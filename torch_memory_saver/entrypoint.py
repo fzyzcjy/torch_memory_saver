@@ -5,7 +5,6 @@ import json
 import numpy as np
 import logging
 import os
-import re
 import sys
 import threading
 from collections import defaultdict
@@ -39,10 +38,6 @@ def _encode_cstr(value: str, label: str, *, allow_empty: bool = False) -> bytes:
 
 def _read_disk_backup_info(cdll) -> dict:
     return json.loads(cdll.tms_get_disk_backup_info().decode("utf-8", errors="replace"))
-
-
-_SPILL_DIR_RE = re.compile(r"^pid_\d+_[A-Za-z0-9]{6}\Z")
-_SPILL_FILE_RE = re.compile(r"^(?:slot_\d+|probe)\.bin\Z")
 
 
 def _torch_supports_detached_mempool_free() -> bool:
@@ -87,25 +82,6 @@ def _require_disk_configured(cdll) -> None:
             "configure disk backup first: call configure_direct_disk_backup(path), "
             "set_disk_backup_dir(path), or set TMS_DISK_BACKUP_DIR"
         )
-
-
-def _remove_stale_spill_dirs(path: str) -> None:
-    if not os.path.isdir(path):
-        return
-    # Only delete dirs holding nothing but TMS spill files.
-    with os.scandir(path) as entries:
-        for entry in entries:
-            if not _SPILL_DIR_RE.match(entry.name) or not entry.is_dir(follow_symlinks=False):
-                continue
-            with os.scandir(entry.path) as sub_entries:
-                children = list(sub_entries)
-            if all(
-                child.is_file(follow_symlinks=False) and _SPILL_FILE_RE.match(child.name)
-                for child in children
-            ):
-                for child in children:
-                    os.unlink(child.path)
-                os.rmdir(entry.path)
 
 
 class TorchMemorySaver:
@@ -259,8 +235,8 @@ class TorchMemorySaver:
         if error is not None:
             raise RuntimeError(error.decode("utf-8", errors="replace"))
 
-    def get_disk_backup_info(self) -> dict:
-        """Return native capability, placement, fd flags, and cumulative I/O bytes."""
+    def _get_disk_backup_info(self) -> dict:
+        """Internal diagnostic helper returning native capability, placement, fd flags, and I/O counters."""
         self._ensure_initialized()
         return _read_disk_backup_info(self._impl._binary_wrapper.cdll)
 
@@ -271,21 +247,6 @@ class TorchMemorySaver:
         error = self._impl._binary_wrapper.cdll.tms_set_disk_backup_dir_checked(encoded_path)
         if error is not None:
             raise RuntimeError(error.decode("utf-8", errors="replace"))
-
-    def clear_disk_backup_dir(self, path: str) -> None:
-        """Offline cleanup: remove stale pid_* spill subdirectories when no other process uses `path`."""
-        _encode_cstr(path, "path")
-        if os.path.islink(path):
-            raise ValueError("disk backup path must be a directory, not a symlink")
-        if os.path.lexists(path) and not os.path.isdir(path):
-            raise ValueError("disk backup path must be a directory")
-        if self._impl is not None and os.path.exists(path):
-            info = _read_disk_backup_info(self._impl._binary_wrapper.cdll)
-            if info.get("direct") and os.path.realpath(path) == info.get("directory"):
-                raise RuntimeError(
-                    "cannot clear active configured disk backup directory in-process"
-                )
-        _remove_stale_spill_dirs(path)
 
     def _validate_cpu_backup_backend(
         self,

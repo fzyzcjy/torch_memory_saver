@@ -58,6 +58,8 @@ int main(int, char** argv) {
     snprintf(name, sizeof(name), "%s/native_XXXXXX", argv[1]);
     TestFile file(mkostemp(name, O_DIRECT | O_CLOEXEC));
     system_check(file.fd >= 0, "create direct fixture");
+    assert(unlink(name) == 0);
+    assert(!std::filesystem::exists(name));
     uint32_t dio_mask = 0, mem_align = 0, offset_align = 0;
     system_check(query_fd_dioalign(file.fd, dio_mask, mem_align, offset_align), "statx");
     if (!(dio_mask & kTmsStatxDioAlign)) {
@@ -106,7 +108,6 @@ int main(int, char** argv) {
     assert(json_string("a\x01\"\\") == "\"a\\u0001\\\"\\\\\"");
     free(buffer);
     file.finish();
-    assert(unlink(name) == 0);
     return 0;
 }
 ''', encoding="utf-8")
@@ -215,9 +216,10 @@ int main(int, char** argv) {
 
     DiskBackupSlot slot;
     backend.offload(gpu_buf.data(), total, slot);
-    assert(slot.populated && !slot.path.empty() && slot.logical_bytes == total);
-    assert(std::filesystem::exists(slot.path));
+    assert(slot.populated && slot.fd >= 0 && slot.logical_bytes == total);
+    assert(std::filesystem::is_empty(dir));
     assert(backend.info().find("\"active_slots\":1") != std::string::npos);
+    assert(backend.info().find("\"process_directory\"") == std::string::npos);
 
     for (int cycle = 0; cycle < 2; ++cycle) {
         std::fill(gpu_buf.begin(), gpu_buf.end(), static_cast<uint8_t>(0xfe - cycle));
@@ -227,10 +229,11 @@ int main(int, char** argv) {
         }
     }
 
-    std::string spill_path = slot.path;
+    int saved_fd = slot.fd;
     backend.release(slot);
-    assert(!slot.populated && slot.path.empty());
-    assert(!std::filesystem::exists(spill_path));
+    assert(!slot.populated && slot.fd == -1);
+    errno = 0;
+    assert(fcntl(saved_fd, F_GETFD) == -1 && errno == EBADF);
     assert(backend.info().find("\"active_slots\":0") != std::string::npos);
     assert(backend.info().find("\"active_padded_bytes\":0") != std::string::npos);
     return 0;
@@ -289,36 +292,31 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
             with tms.region(**bad_kwargs):
                 pass
 
-    stale_root = tmp_path / "stale_spill"
-    for name in ("pid_999999_abcdef", "pid_123_abc123"):
-        stale_sub = stale_root / name
-        stale_sub.mkdir(parents=True)
-        (stale_sub / "slot_1.bin").write_bytes(b"stale")
-    foreign = stale_root / "pid_42_zzzzzz"
-    (foreign / "nested").mkdir(parents=True)
-    (foreign / "user.txt").write_bytes(b"user")
-    keep_file = stale_root / "keep.txt"
+    assert not hasattr(tms, "clear_disk_backup_dir")
+    assert not hasattr(tms, "get_disk_backup_info")
+    assert callable(tms._get_disk_backup_info)
+
+    dir_checks = tmp_path / "dir_checks"
+    dir_checks.mkdir()
+    keep_file = dir_checks / "keep.txt"
     keep_file.write_bytes(b"keep")
-    tms.clear_disk_backup_dir(str(stale_root))
-    assert sorted(p.name for p in stale_root.iterdir()) == ["keep.txt", "pid_42_zzzzzz"]
-    assert (foreign / "user.txt").read_bytes() == b"user"
 
     tms_torch = TorchMemorySaver()
     tms_torch.hook_mode = "torch"
     with pytest.raises(ValueError):
         tms_torch.pause("bad\x00tag")
-    dangling = stale_root / "dangling"
-    dangling.symlink_to(stale_root / "missing_target")
-    loop_a = stale_root / "loop_a"
-    loop_b = stale_root / "loop_b"
+    dangling = dir_checks / "dangling"
+    dangling.symlink_to(dir_checks / "missing_target")
+    loop_a = dir_checks / "loop_a"
+    loop_b = dir_checks / "loop_b"
     loop_a.symlink_to(loop_b)
     loop_b.symlink_to(loop_a)
     for bad_dir in (keep_file, keep_file / "child", dangling, dangling / "child", loop_a, loop_a / "child"):
         with pytest.raises(RuntimeError, match="directory"):
             tms_torch.set_disk_backup_dir(str(bad_dir))
-    lazy_missing = stale_root / "lazy_missing" / "nested"
+    lazy_missing = dir_checks / "lazy_missing" / "nested"
     tms_torch.set_disk_backup_dir(str(lazy_missing))
-    assert not (stale_root / "lazy_missing").exists()
+    assert not (dir_checks / "lazy_missing").exists()
 
     for ver in (
         "2.6.0+cu124", "2.7.1", "2.8.0a0+5228986c39", "2.8.0b1",

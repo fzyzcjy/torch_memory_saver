@@ -114,6 +114,20 @@ void system_check(bool ok, const char* operation) {
     if (!ok) throw std::runtime_error(std::string("direct disk backup: ") + operation + ": " + strerror(errno));
 }
 
+int create_unlinked_temp_file(const std::string& dir, const char* prefix, int open_flags,
+                              const char* op_name) {
+    std::string tmpl = dir + "/" + prefix + "XXXXXX";
+    int fd = ::mkostemp(tmpl.data(), open_flags);
+    system_check(fd >= 0, op_name);
+    if (::unlink(tmpl.c_str()) != 0) {
+        int saved_errno = errno;
+        (void)::close(fd);
+        errno = saved_errno;
+        system_check(false, "unlink anonymous disk backup file");
+    }
+    return fd;
+}
+
 #if (defined(USE_CUDA) && defined(__linux__)) || defined(TMS_TEST_DIRECT_IO_HELPERS)
 size_t round_up(size_t n, size_t a) {
     require(a && n <= std::numeric_limits<size_t>::max() - (a - 1), "size/alignment overflow");
@@ -287,15 +301,27 @@ DiskBackend::~DiskBackend() {
         munmap(mapping_base_, mapping_bytes_);
     }
 #endif
-    if (owns_process_resources_() && !proc_dir_.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(proc_dir_, ec);
-    }
-    proc_dir_.clear();
     owner_pid_ = 0;
     staging_buf_ = nullptr;
     mapping_base_ = nullptr;
     mapping_bytes_ = 0;
+}
+
+void DiskBackend::release(DiskBackupSlot& slot) {
+    if (slot.fd >= 0) {
+        (void)::close(slot.fd);
+        slot.fd = -1;
+    }
+    if (slot.populated) {
+        SIMPLE_CHECK(
+            active_slots_ > 0 && active_padded_bytes_ >= slot.padded_bytes,
+            "disk backup active counter underflow");
+        active_padded_bytes_ -= slot.padded_bytes;
+        --active_slots_;
+    }
+    slot.logical_bytes = 0;
+    slot.padded_bytes = 0;
+    slot.populated = false;
 }
 
 void DiskBackend::set_dir(const std::string& dir) {
@@ -459,25 +485,14 @@ void DiskBackend::configure(
     std::string prev_dir = dir_;
     const int prev_numa = numa_node_;
     const pid_t self_pid = ::getpid();
-    std::string proc_dir;
-    std::string probe_path;
     int probe_fd = -1;
     try {
-        std::string proc_tmpl =
-            normalized + "/pid_" + std::to_string(static_cast<long long>(self_pid)) + "_XXXXXX";
-        char* created = ::mkdtemp(proc_tmpl.data());
-        system_check(created != nullptr, "mkdtemp disk spill directory");
-        proc_dir = created;
-        probe_path = proc_dir + "/probe.bin";
-
         dir_ = std::move(normalized);
-        proc_dir_ = proc_dir;
         owner_pid_ = self_pid;
         numa_node_ = resolved_numa;
         chunk_bytes_ = resolved_chunk_bytes;
 
-        probe_fd = ::open(probe_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0600);
-        system_check(probe_fd >= 0, "open O_DIRECT probe");
+        probe_fd = create_unlinked_temp_file(dir_, ".tms_probe_", O_DIRECT | O_CLOEXEC, "open O_DIRECT probe");
         check_fd_(probe_fd);
         ensure_staging_buf_();
 
@@ -494,14 +509,10 @@ void DiskBackend::configure(
         int close_rc = ::close(probe_fd);
         probe_fd = -1;
         system_check(close_rc == 0, "close direct probe");
-        (void)::unlink(probe_path.c_str());
         configured_ = true;
     } catch (...) {
         if (probe_fd >= 0) {
             (void)::close(probe_fd);
-        }
-        if (!probe_path.empty()) {
-            (void)::unlink(probe_path.c_str());
         }
         if (mapping_base_ != nullptr) {
             if (staging_buf_ != nullptr) cudaHostUnregister(staging_buf_);
@@ -511,11 +522,6 @@ void DiskBackend::configure(
         mapping_bytes_ = 0;
         page_bytes_ = 0;
         mem_alignment_ = io_alignment_ = 0;
-        if (!proc_dir.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(proc_dir, ec);
-        }
-        proc_dir_.clear();
         owner_pid_ = 0;
         dir_ = std::move(prev_dir);
         numa_node_ = prev_numa;
@@ -546,29 +552,21 @@ void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     try {
         require(configured_, "direct disk backend is not configured");
         require(owns_process_resources_(), "inherited pre-fork disk backend cannot be used in child process");
-        require(!slot.populated && slot.path.empty(), "disk backup slot already populated");
+        require(!slot.populated && slot.fd < 0, "disk backup slot already populated");
         size_t padded = round_up(size, io_alignment_);
         require(padded <= static_cast<size_t>(std::numeric_limits<off_t>::max()), "file size overflow");
 
-        std::string slot_path = proc_dir_ + "/slot_" + std::to_string(++next_slot_id_) + ".bin";
-        int fd = ::open(slot_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0600);
-        system_check(fd >= 0, "open O_DIRECT slot for write");
+        int fd = create_unlinked_temp_file(dir_, ".tms_slot_", O_DIRECT | O_CLOEXEC, "open O_DIRECT slot");
         try {
             check_fd_(fd);
             system_check(::ftruncate(fd, static_cast<off_t>(padded)) == 0, "ftruncate padded file");
             stream_(fd, gpu_ptr, size, true);
-            int close_rc = ::close(fd);
-            fd = -1;
-            system_check(close_rc == 0, "close slot after write");
         } catch (...) {
-            if (fd >= 0) {
-                (void)::close(fd);
-            }
-            (void)::unlink(slot_path.c_str());
+            (void)::close(fd);
             throw;
         }
 
-        slot.path = std::move(slot_path);
+        slot.fd = fd;
         ++active_slots_;
         active_padded_bytes_ += padded;
         slot.logical_bytes = size;
@@ -582,46 +580,15 @@ void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
 void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     try {
         require(configured_ && owns_process_resources_() && slot.populated &&
-                    !slot.path.empty() && slot.logical_bytes == size,
+                    slot.fd >= 0 && slot.logical_bytes == size,
                 "missing/mismatched disk backup");
-        int fd = ::open(slot.path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-        system_check(fd >= 0, "open O_DIRECT slot for read");
-        try {
-            struct stat st{};
-            system_check(::fstat(fd, &st) == 0, "fstat backup");
-            require(st.st_size >= 0 && static_cast<size_t>(st.st_size) == slot.padded_bytes,
-                    "backup padded length mismatch");
-            stream_(fd, gpu_ptr, size, false);
-            int close_rc = ::close(fd);
-            fd = -1;
-            system_check(close_rc == 0, "close slot after read");
-        } catch (...) {
-            if (fd >= 0) {
-                (void)::close(fd);
-            }
-            throw;
-        }
+        struct stat st{};
+        system_check(::fstat(slot.fd, &st) == 0, "fstat backup");
+        require(st.st_size >= 0 && static_cast<size_t>(st.st_size) == slot.padded_bytes,
+                "backup padded length mismatch");
+        stream_(slot.fd, gpu_ptr, size, false);
     } catch (const std::exception& e) {
         SIMPLE_CHECK(false, e.what());
-    }
-}
-
-void DiskBackend::release(DiskBackupSlot& slot) {
-    if (!slot.path.empty()) {
-        if (owns_process_resources_()) {
-            (void)::unlink(slot.path.c_str());
-        }
-        if (slot.populated) {
-            SIMPLE_CHECK(
-                active_slots_ > 0 && active_padded_bytes_ >= slot.padded_bytes,
-                "disk backup active counter underflow");
-            active_padded_bytes_ -= slot.padded_bytes;
-            --active_slots_;
-        }
-        slot.path.clear();
-        slot.logical_bytes = 0;
-        slot.padded_bytes = 0;
-        slot.populated = false;
     }
 }
 
@@ -630,7 +597,6 @@ std::string DiskBackend::info() const {
     std::ostringstream out;
     out << "{\"direct\":" << (configured_ ? "true" : "false")
         << ",\"directory\":" << json_string(dir_)
-        << ",\"process_directory\":" << json_string(proc_dir_)
         << ",\"staging_address\":" << (has_staging ? reinterpret_cast<uintptr_t>(staging_buf_) : 0)
         << ",\"staging_bytes\":" << (has_staging ? chunk_bytes_ : 0)
         << ",\"requested_numa_node\":" << numa_node_
@@ -680,15 +646,13 @@ void DiskBackend::warn_once_if_not_real_disk_() {
 #endif
 }
 
-int DiskBackend::create_slot_file_(DiskBackupSlot& slot, size_t size) {
+int DiskBackend::create_slot_file_(size_t size) {
     const std::string base = effective_dir_();
     warn_once_if_not_real_disk_();
     std::error_code ec;
     std::filesystem::create_directories(base, ec);
 
-    std::string tmpl = base + "/tms_XXXXXX";
-    int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
-    system_check(fd >= 0, "create buffered disk backup file");
+    int fd = create_unlinked_temp_file(base, ".tms_slot_", O_CLOEXEC, "create buffered disk backup file");
     try {
         if (size > 0) {
 #if defined(__linux__)
@@ -705,19 +669,11 @@ int DiskBackend::create_slot_file_(DiskBackupSlot& slot, size_t size) {
             system_check(::ftruncate(fd, static_cast<off_t>(size)) == 0, "ftruncate buffered slot");
 #endif
         }
-        slot.path = std::move(tmpl);
         return fd;
     } catch (...) {
         (void)::close(fd);
-        (void)::unlink(tmpl.c_str());
         throw;
     }
-}
-
-int DiskBackend::open_slot_file_(const DiskBackupSlot& slot) {
-    int fd = ::open(slot.path.c_str(), O_RDONLY | O_CLOEXEC);
-    system_check(fd >= 0, "open buffered disk backup file");
-    return fd;
 }
 
 void DiskBackend::configure(
@@ -733,9 +689,9 @@ void DiskBackend::configure(
 void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     try {
         ensure_staging_buf_();
-        require(!slot.populated && slot.path.empty(), "disk backup slot already populated");
+        require(!slot.populated && slot.fd < 0, "disk backup slot already populated");
         require(size <= static_cast<size_t>(std::numeric_limits<off_t>::max()), "file size overflow");
-        int fd = create_slot_file_(slot, size);
+        int fd = create_slot_file_(size);
         try {
             for (size_t offset = 0; offset < size;) {
                 size_t n = std::min(chunk_bytes_, size - offset);
@@ -744,19 +700,11 @@ void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
                 offset += n;
             }
             drop_page_cache(fd, size, /*sync=*/true);
-            int close_rc = ::close(fd);
-            fd = -1;
-            system_check(close_rc == 0, "close buffered slot after write");
         } catch (...) {
-            if (fd >= 0) {
-                (void)::close(fd);
-            }
-            if (!slot.path.empty()) {
-                (void)::unlink(slot.path.c_str());
-                slot.path.clear();
-            }
+            (void)::close(fd);
             throw;
         }
+        slot.fd = fd;
         ++active_slots_;
         active_padded_bytes_ += size;
         logical_write_bytes_ += size;
@@ -772,47 +720,19 @@ void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
 void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     try {
         ensure_staging_buf_();
-        require(slot.populated && !slot.path.empty() && slot.logical_bytes == size,
+        require(slot.populated && slot.fd >= 0 && slot.logical_bytes == size,
                 "missing/mismatched disk backup");
-        int fd = open_slot_file_(slot);
-        try {
-            for (size_t offset = 0; offset < size;) {
-                size_t n = std::min(chunk_bytes_, size - offset);
-                pread_all(fd, staging_buf_, n, static_cast<off_t>(offset));
-                CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
-                offset += n;
-            }
-            drop_page_cache(fd, size, /*sync=*/false);
-            int close_rc = ::close(fd);
-            fd = -1;
-            system_check(close_rc == 0, "close buffered slot after read");
-        } catch (...) {
-            if (fd >= 0) {
-                (void)::close(fd);
-            }
-            throw;
+        for (size_t offset = 0; offset < size;) {
+            size_t n = std::min(chunk_bytes_, size - offset);
+            pread_all(slot.fd, staging_buf_, n, static_cast<off_t>(offset));
+            CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
+            offset += n;
         }
+        drop_page_cache(slot.fd, size, /*sync=*/false);
         logical_read_bytes_ += size;
         padded_read_bytes_ += size;
     } catch (const std::exception& e) {
         SIMPLE_CHECK(false, e.what());
-    }
-}
-
-void DiskBackend::release(DiskBackupSlot& slot) {
-    if (!slot.path.empty()) {
-        (void)::unlink(slot.path.c_str());
-        if (slot.populated) {
-            SIMPLE_CHECK(
-                active_slots_ > 0 && active_padded_bytes_ >= slot.padded_bytes,
-                "disk backup active counter underflow");
-            active_padded_bytes_ -= slot.padded_bytes;
-            --active_slots_;
-        }
-        slot.path.clear();
-        slot.logical_bytes = 0;
-        slot.padded_bytes = 0;
-        slot.populated = false;
     }
 }
 
@@ -821,7 +741,6 @@ std::string DiskBackend::info() const {
     std::ostringstream out;
     out << "{\"direct\":false"
         << ",\"directory\":" << json_string(effective_dir_())
-        << ",\"process_directory\":\"\""
         << ",\"staging_address\":" << (has_staging ? reinterpret_cast<uintptr_t>(staging_buf_) : 0)
         << ",\"staging_bytes\":" << (has_staging ? chunk_bytes_ : 0)
         << ",\"requested_numa_node\":-1"

@@ -13,7 +13,7 @@
 #endif
 
 struct DiskBackupSlot {
-    std::string path;
+    int fd = -1;
     size_t logical_bytes = 0;
     size_t padded_bytes = 0;
     bool populated = false;
@@ -55,16 +55,13 @@ private:
 #else
     std::string effective_dir_() const;
     void warn_once_if_not_real_disk_();
-    int create_slot_file_(DiskBackupSlot& slot, size_t size);
-    int open_slot_file_(const DiskBackupSlot& slot);
+    int create_slot_file_(size_t size);
     bool checked_fs_ = false;
 #endif
 
     std::string dir_;
-    std::string proc_dir_;
     size_t chunk_bytes_;
     pid_t owner_pid_ = 0;
-    uint64_t next_slot_id_ = 0;
     void* staging_buf_ = nullptr;
     void* mapping_base_ = nullptr;
     size_t mapping_bytes_ = 0;
