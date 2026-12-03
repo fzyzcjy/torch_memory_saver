@@ -44,6 +44,10 @@ _skip_on_lupine = pytest.mark.skipif(
 )
 _xpu_only = pytest.mark.skipif(not _IS_XPU, reason="XPU-specific path")
 _rocm_only = pytest.mark.skipif(torch.version.hip is None, reason="ROCm-specific path")
+_linux_cuda_only = pytest.mark.skipif(
+    sys.platform != "linux" or torch.version.hip is not None or _IS_XPU or _IS_MUSA or is_mlu(),
+    reason="Linux CUDA-only path",
+)
 _device_module = get_device_module()
 _multi_device_only = pytest.mark.skipif(
     _device_module.device_count() < 2,
@@ -116,36 +120,25 @@ def test_cpu_backup_preload_backend_from_env():
 
 
 @_skip_on_xpu
-@_skip_on_musa
 @_skip_on_lupine
 @pytest.mark.skipif(
-    sys.platform != "linux" or torch.version.hip is not None or is_mlu(),
-    reason="Direct disk backup is Linux CUDA-only",
+    torch.version.hip is not None and int(torch.version.hip.split(".", 1)[0]) < 7,
+    reason="Disk backup requires ROCm >= 7.0",
 )
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_disk_backup(hook_mode):
     _test_core(disk_backup.run, hook_mode=hook_mode)
 
 
-@_skip_on_xpu
-@_skip_on_musa
+@_linux_cuda_only
 @_skip_on_lupine
-@pytest.mark.skipif(
-    sys.platform != "linux" or torch.version.hip is not None or is_mlu(),
-    reason="Direct disk backup is Linux CUDA-only",
-)
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_disk_backup_multi_instance_and_first_pause(hook_mode):
     _test_core(disk_backup.run_multi_instance_and_first_pause, hook_mode=hook_mode)
 
 
-@_skip_on_xpu
-@_skip_on_musa
+@_linux_cuda_only
 @_skip_on_lupine
-@pytest.mark.skipif(
-    sys.platform != "linux" or torch.version.hip is not None or is_mlu(),
-    reason="Direct disk backup is Linux CUDA-only",
-)
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_disk_backup_env_and_set_dir_auto_configure(hook_mode):
     _test_core(disk_backup.run_env_and_set_dir_auto_configure, hook_mode=hook_mode)
@@ -295,24 +288,14 @@ def test_nested_region():
         _test_core(nested_region.run, hook_mode="preload")
 
 
-@_skip_on_xpu
-@_skip_on_musa
-@pytest.mark.skipif(
-    sys.platform != "linux" or torch.version.hip is not None or is_mlu(),
-    reason="CUDA expandable_segments runtime guard is Linux CUDA-only",
-)
+@_linux_cuda_only
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_expandable_segments(hook_mode):
     with change_env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"):
         _test_core(expandable_segments.run, hook_mode=hook_mode)
 
 
-@_skip_on_xpu
-@_skip_on_musa
-@pytest.mark.skipif(
-    sys.platform != "linux" or torch.version.hip is not None or is_mlu(),
-    reason="CUDA expandable_segments runtime guard is Linux CUDA-only",
-)
+@_linux_cuda_only
 def test_expandable_segments_cuda_graph():
     with change_env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"):
         _test_core(expandable_segments.run_cuda_graph, hook_mode="preload")

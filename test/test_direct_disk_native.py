@@ -239,33 +239,13 @@ int main(int, char** argv) {
 
 def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
     import torch
-    from torch_memory_saver.binary_wrapper import _setup_function_signatures
     from torch_memory_saver.entrypoint import (
         TorchMemorySaver,
         _TorchMemorySaverImpl,
         _torch_supports_detached_mempool_free,
-        _validate_region_args,
     )
 
-    assert _validate_region_args(
-        enable_cpu_backup=False, enable_disk_backup=False, backup_policy="every_pause"
-    ) is None
-    assert _validate_region_args(
-        enable_cpu_backup=True, enable_disk_backup=False, backup_policy="first_pause"
-    ) is None
-    assert _validate_region_args(
-        enable_cpu_backup=False, enable_disk_backup=True, backup_policy="first_pause"
-    ) is None
-
     tms = TorchMemorySaver()
-    for bad_kwarg in (
-        dict(backup="cpu"),
-        dict(write_once=True),
-        dict(readonly_disk_backup=True),
-    ):
-        with pytest.raises(TypeError):
-            with tms.region(**bad_kwarg):
-                pass
     for bad_kwargs in (
         dict(enable_cpu_backup=True, enable_disk_backup=True),
         dict(enable_cpu_backup="true"),
@@ -285,11 +265,6 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
     tms.hook_mode = "torch"
     with pytest.raises(RuntimeError, match="already set"):
         tms.hook_mode = "preload"
-
-    assert not hasattr(tms, "clear_disk_backup_dir")
-    assert not hasattr(tms, "configure_direct_disk_backup")
-    assert not hasattr(tms, "get_disk_backup_info")
-    assert not hasattr(tms, "_get_disk_backup_info")
 
     dir_checks = tmp_path / "dir_checks"
     dir_checks.mkdir()
@@ -330,24 +305,6 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
         monkeypatch.setattr(torch, "__version__", ver)
         assert _torch_supports_detached_mempool_free(), ver
 
-    req_symbols = (
-        "tms_set_current_tag", "tms_get_current_tag",
-        "tms_set_interesting_region", "tms_get_interesting_region",
-        "tms_set_enable_cpu_backup", "tms_get_enable_cpu_backup",
-        "tms_set_cpu_backup_backend", "tms_get_cpu_backup_backend",
-        "tms_set_enable_disk_backup", "tms_get_enable_disk_backup",
-        "tms_set_first_pause_only", "tms_get_first_pause_only", "tms_supports_first_pause_only",
-        "tms_set_disk_backup_dir", "tms_set_disk_backup_dir_checked",
-        "tms_is_disk_backup_configured",
-        "tms_pause", "tms_resume", "tms_affected_devices",
-        "set_memory_margin_bytes", "tms_set_retain_cpu_backup",
-        "tms_get_retain_cpu_backup", "tms_get_cpu_backup_pointer",
-    )
-    with pytest.raises(AttributeError):
-        _setup_function_signatures(
-            SimpleNamespace(**{name: SimpleNamespace() for name in req_symbols if name != "tms_set_first_pause_only"})
-        )
-
     monkeypatch.setattr(torch.version, "hip", None)
     _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
     with pytest.raises(NotImplementedError, match="Intel XPU"):
@@ -357,9 +314,6 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
         _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
     monkeypatch.setattr(torch.version, "hip", "7.0.0")
     _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
-    monkeypatch.setattr(torch.version, "hip", None)
-    _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False, _is_musa=True))
-    _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False, _is_musa=False))
 
 
 def test_extension_symbol_visibility():

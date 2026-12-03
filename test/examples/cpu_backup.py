@@ -261,7 +261,7 @@ def run_backup_policy_first_pause(hook_mode: str):
         assert torch_memory_saver.get_cpu_backup(t, zero_copy=True).data_ptr() == ro_ptrs[b]
     assert torch.equal(rw.cpu(), rw_updated)
 
-    # Cross-instance pause() retires pools cleanly so reuse allocates fresh backups and del reclaims host RAM.
+    # Exiting a first_pause region detaches its local pool so reuse allocates fresh backups and del reclaims host RAM.
     for cycle in range(2):
         oracle = _make_pattern(size=4096, offset=120 + cycle * 30).to(torch.float32)
         with tms2.region(tag="ro_reuse", enable_cpu_backup=True, backup_policy="first_pause"):

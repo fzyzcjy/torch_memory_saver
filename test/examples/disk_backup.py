@@ -11,7 +11,14 @@ import torch
 
 from torch_memory_saver import TorchMemorySaver, torch_memory_saver
 from torch_memory_saver.entrypoint import _torch_supports_detached_mempool_free
-from torch_memory_saver.testing_utils import empty_cache, get_device, is_mlu
+from torch_memory_saver.testing_utils import empty_cache, get_device, is_mlu, is_musa
+
+_IS_LINUX_CUDA = (
+    sys.platform == "linux"
+    and torch.version.hip is None
+    and not is_mlu()
+    and not is_musa()
+)
 
 
 def run(hook_mode: str):
@@ -76,15 +83,15 @@ def _run(device: str, disk_dir: str):
         slots = _open_tms_slot_fds(disk_dir)
         assert os.listdir(disk_dir) == []
         assert len(slots) >= 2
-        assert all(
-            (fl & os.O_DIRECT) and (fd_fl & fcntl.FD_CLOEXEC)
-            for _, fl, fd_fl in slots.values()
-        )
+        assert all(fd_fl & fcntl.FD_CLOEXEC for _, _, fd_fl in slots.values())
+        if _IS_LINUX_CUDA:
+            assert all(fl & os.O_DIRECT for _, fl, _ in slots.values())
         total_padded = sum(st_size for st_size, _, _ in slots.values())
         assert total_padded >= big.numel() * 4 + small.numel()
         slot_padded_sizes.add(total_padded)
         _, write_after = _proc_io_bytes()
-        assert write_after - write_before >= big.numel() * 4
+        if _IS_LINUX_CUDA:
+            assert write_after - write_before >= big.numel() * 4
 
         occupy = torch.full((20_000_000,), 30, dtype=torch.uint8, device=device)
         del occupy
@@ -93,7 +100,8 @@ def _run(device: str, disk_dir: str):
         read_before, _ = _proc_io_bytes()
         torch_memory_saver.resume()
         read_after, _ = _proc_io_bytes()
-        assert read_after - read_before >= big.numel() * 4
+        if _IS_LINUX_CUDA:
+            assert read_after - read_before >= big.numel() * 4
         assert torch.equal(big.cpu(), big_oracle)
         assert torch.equal(small.cpu(), small_oracle)
         assert _open_tms_slot_fds(disk_dir) == {}
@@ -120,7 +128,8 @@ def _run(device: str, disk_dir: str):
     torch_memory_saver.pause("nest_inner_disk")
     assert len(_open_tms_slot_fds(disk_dir)) >= 1
     _, after_nested = _proc_io_bytes()
-    assert after_nested - before_nested >= 4096 * 4
+    if _IS_LINUX_CUDA:
+        assert after_nested - before_nested >= 4096 * 4
     assert outer_live_t.cpu().eq(19.0).all().item()
     assert disabled_t.cpu().eq(77.0).all().item()
     torch_memory_saver.resume("nest_inner_disk")
@@ -297,31 +306,22 @@ def run_env_and_set_dir_auto_configure(hook_mode: str):
     with tempfile.TemporaryDirectory(prefix="tms_env_dir_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as d_env:
         _run_child(
             f"""
-import fcntl, gc, os, torch
+import fcntl, gc, os, sys, torch
+sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})
+from disk_backup import _open_tms_slot_fds
 from torch_memory_saver import torch_memory_saver
-def slot_fds(d):
-    p = os.path.realpath(d) + "/.tms_slot_"
-    out = {{}}
-    for e in os.listdir("/proc/self/fd"):
-        try:
-            t = os.readlink(f"/proc/self/fd/{{e}}")
-        except OSError:
-            continue
-        if t.startswith(p) and t.endswith(" (deleted)"):
-            out[int(e)] = (fcntl.fcntl(int(e), fcntl.F_GETFL), fcntl.fcntl(int(e), fcntl.F_GETFD))
-    return out
 torch_memory_saver.hook_mode = {hook_mode!r}
 oracle = torch.arange(1024, dtype=torch.float32)
 with torch_memory_saver.region(tag="env", enable_disk_backup=True):
     t = oracle.to("cuda")
 torch_memory_saver.pause()
-fds = slot_fds({d_env!r})
-assert len(fds) >= 1 and all((fl & os.O_DIRECT) and (fd_fl & fcntl.FD_CLOEXEC) for fl, fd_fl in fds.values())
+fds = _open_tms_slot_fds({d_env!r})
+assert len(fds) >= 1 and all((fl & os.O_DIRECT) and (fd_fl & fcntl.FD_CLOEXEC) for _, fl, fd_fl in fds.values())
 torch_memory_saver.resume()
-assert slot_fds({d_env!r}) == {{}}
+assert _open_tms_slot_fds({d_env!r}) == {{}}
 assert torch.equal(t.cpu(), oracle)
 del t; gc.collect(); torch.cuda.empty_cache()
-assert slot_fds({d_env!r}) == {{}}
+assert _open_tms_slot_fds({d_env!r}) == {{}}
 """,
             extra_env={"TMS_DISK_BACKUP_DIR": d_env},
         )
@@ -330,26 +330,17 @@ assert slot_fds({d_env!r}) == {{}}
     with tempfile.TemporaryDirectory(prefix="tms_set_dir_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as d_set:
         _run_child(
             f"""
-import fcntl, os, torch
+import fcntl, os, sys, torch
+sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})
+from disk_backup import _open_tms_slot_fds
 from torch_memory_saver import torch_memory_saver
-def slot_fds(d):
-    p = os.path.realpath(d) + "/.tms_slot_"
-    out = {{}}
-    for e in os.listdir("/proc/self/fd"):
-        try:
-            t = os.readlink(f"/proc/self/fd/{{e}}")
-        except OSError:
-            continue
-        if t.startswith(p) and t.endswith(" (deleted)"):
-            out[int(e)] = (fcntl.fcntl(int(e), fcntl.F_GETFL), fcntl.fcntl(int(e), fcntl.F_GETFD))
-    return out
 torch_memory_saver.hook_mode = {hook_mode!r}
 torch_memory_saver.set_disk_backup_dir({d_set!r})
 with torch_memory_saver.region(tag="exit", enable_disk_backup=True):
     _t = torch.full((4096,), 9, dtype=torch.uint8, device="cuda")
 torch_memory_saver.pause()
-fds = slot_fds({d_set!r})
-assert len(fds) >= 1 and all((fl & os.O_DIRECT) and (fd_fl & fcntl.FD_CLOEXEC) for fl, fd_fl in fds.values())
+fds = _open_tms_slot_fds({d_set!r})
+assert len(fds) >= 1 and all((fl & os.O_DIRECT) and (fd_fl & fcntl.FD_CLOEXEC) for _, fl, fd_fl in fds.values())
 assert os.listdir({d_set!r}) == []
 os._exit(0)
 """
