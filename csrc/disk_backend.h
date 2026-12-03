@@ -49,7 +49,6 @@ private:
     pid_t owner_pid_ = 0;
     void* mapping_base_ = nullptr;
     size_t mapping_bytes_ = 0;
-    size_t mem_alignment_ = 0;
     size_t io_alignment_ = 0;
     bool configured_ = false;
 #else

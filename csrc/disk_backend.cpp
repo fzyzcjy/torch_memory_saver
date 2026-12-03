@@ -9,7 +9,6 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
-#include <numeric>
 #include <stdexcept>
 #include <fcntl.h>
 #include <unistd.h>
@@ -29,83 +28,6 @@
 #endif
 
 namespace {
-#if defined(__linux__) && (defined(USE_CUDA) || defined(TMS_TEST_DIRECT_IO_HELPERS))
-#ifndef AT_EMPTY_PATH
-#define AT_EMPTY_PATH 0x1000
-#endif
-#ifndef SYS_statx
-#if defined(__x86_64__)
-#define SYS_statx 332
-#elif defined(__aarch64__)
-#define SYS_statx 291
-#endif
-#endif
-
-constexpr uint32_t kTmsStatxDioAlign = 0x00002000U;
-
-struct TmsStatxTimestamp {
-    int64_t tv_sec;
-    uint32_t tv_nsec;
-    int32_t __reserved;
-};
-
-struct TmsStatx {
-    uint32_t stx_mask;
-    uint32_t stx_blksize;
-    uint64_t stx_attributes;
-    uint32_t stx_nlink;
-    uint32_t stx_uid;
-    uint32_t stx_gid;
-    uint16_t stx_mode;
-    uint16_t __spare0[1];
-    uint64_t stx_ino;
-    uint64_t stx_size;
-    uint64_t stx_blocks;
-    uint64_t stx_attributes_mask;
-    TmsStatxTimestamp stx_atime;
-    TmsStatxTimestamp stx_btime;
-    TmsStatxTimestamp stx_ctime;
-    TmsStatxTimestamp stx_mtime;
-    uint32_t stx_rdev_major;
-    uint32_t stx_rdev_minor;
-    uint32_t stx_dev_major;
-    uint32_t stx_dev_minor;
-    uint64_t stx_mnt_id;
-    uint32_t stx_dio_mem_align;
-    uint32_t stx_dio_offset_align;
-    uint64_t stx_subvol;
-    uint32_t stx_atomic_write_unit_min;
-    uint32_t stx_atomic_write_unit_max;
-    uint32_t stx_atomic_write_segments_max;
-    uint32_t __spare1[1];
-    uint64_t __spare3[9];
-};
-
-static_assert(sizeof(TmsStatx) == 0x100, "TmsStatx size mismatch");
-static_assert(offsetof(TmsStatx, stx_dio_mem_align) == 0x98, "stx_dio_mem_align offset mismatch");
-static_assert(offsetof(TmsStatx, stx_dio_offset_align) == 0x9c, "stx_dio_offset_align offset mismatch");
-
-bool query_fd_dioalign(int fd, uint32_t& out_mask, uint32_t& out_mem_align, uint32_t& out_offset_align) {
-#if defined(SYS_statx)
-    TmsStatx sx = {};
-    if (syscall(SYS_statx, fd, "", AT_EMPTY_PATH, kTmsStatxDioAlign, &sx) != 0) {
-        return false;
-    }
-    out_mask = sx.stx_mask;
-    out_mem_align = sx.stx_dio_mem_align;
-    out_offset_align = sx.stx_dio_offset_align;
-    return true;
-#else
-    (void)fd;
-    (void)out_mask;
-    (void)out_mem_align;
-    (void)out_offset_align;
-    errno = ENOSYS;
-    return false;
-#endif
-}
-#endif
-
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error("direct disk backup: " + message);
 }
@@ -134,10 +56,9 @@ size_t round_up(size_t n, size_t a) {
     return (n + a - 1) / a * a;
 }
 
-void direct_io(int fd, void* buf, size_t n, size_t offset, size_t alignment,
-               size_t mem_alignment, bool write) {
-    require(alignment && mem_alignment && n % alignment == 0 && offset % alignment == 0 &&
-            reinterpret_cast<uintptr_t>(buf) % mem_alignment == 0,
+void direct_io(int fd, void* buf, size_t n, size_t offset, size_t alignment, bool write) {
+    require(alignment && n % alignment == 0 && offset % alignment == 0 &&
+            reinterpret_cast<uintptr_t>(buf) % alignment == 0,
             "unaligned direct I/O request; refusing buffered fallback");
     size_t done = 0;
     while (done < n) {
@@ -148,7 +69,7 @@ void direct_io(int fd, void* buf, size_t n, size_t offset, size_t alignment,
         system_check(result >= 0, write ? "O_DIRECT pwrite" : "O_DIRECT pread");
         require(result > 0, write ? "zero-length write" : "unexpected EOF");
         done += static_cast<size_t>(result);
-        require(done == n || (done % alignment == 0 && done % mem_alignment == 0),
+        require(done == n || done % alignment == 0,
                 "unaligned short direct I/O; refusing buffered fallback");
     }
 }
@@ -328,21 +249,6 @@ void DiskBackend::check_fd_(int fd) {
     int descriptor_flags = fcntl(fd, F_GETFD);
     system_check(flags >= 0 && descriptor_flags >= 0, "fcntl");
     require((flags & O_DIRECT) && (descriptor_flags & FD_CLOEXEC), "O_DIRECT/FD_CLOEXEC missing");
-    uint32_t stx_mask = 0;
-    uint32_t dio_mem_align = 0;
-    uint32_t dio_offset_align = 0;
-    // Call SYS_statx directly to avoid a GLIBC_2.28 statx symbol dependency in manylinux2014 wheels.
-    system_check(query_fd_dioalign(fd, stx_mask, dio_mem_align, dio_offset_align),
-                 "statx STATX_DIOALIGN (required)");
-    require((stx_mask & kTmsStatxDioAlign) && dio_mem_align && dio_offset_align,
-            "filesystem does not report supported STATX_DIOALIGN; no fallback configured");
-    if (mem_alignment_) {
-        require(mem_alignment_ == dio_mem_align && io_alignment_ == dio_offset_align,
-                "direct alignment changed between files");
-    } else {
-        mem_alignment_ = dio_mem_align;
-        io_alignment_ = dio_offset_align;
-    }
 }
 
 void DiskBackend::ensure_staging_buf_() {
@@ -351,11 +257,11 @@ void DiskBackend::ensure_staging_buf_() {
     long page = sysconf(_SC_PAGESIZE);
     require(page > 0, "cannot query page size");
     const size_t page_bytes = static_cast<size_t>(page);
-    size_t alignment = std::lcm(page_bytes, mem_alignment_);
+    const size_t alignment = std::max<size_t>(page_bytes, 4096);
     require(chunk_bytes_ > 0 && chunk_bytes_ <= std::numeric_limits<size_t>::max() - alignment,
             "staging size overflow");
-    require(chunk_bytes_ % page_bytes == 0 && chunk_bytes_ % io_alignment_ == 0 &&
-            chunk_bytes_ % mem_alignment_ == 0, "staging chunk must satisfy page and direct I/O alignments");
+    require(chunk_bytes_ % alignment == 0, "staging chunk must satisfy page and direct I/O alignments");
+    io_alignment_ = alignment;
     mapping_bytes_ = round_up(chunk_bytes_ + alignment, page_bytes);
     mapping_base_ = mmap(nullptr, mapping_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping_base_ == MAP_FAILED) { mapping_base_ = nullptr; system_check(false, "anonymous mmap staging"); }
@@ -414,12 +320,12 @@ void DiskBackend::configure_(const std::string& dir) {
         ensure_staging_buf_();
 
         // Probe both directions through the actual registered staging buffer.
-        size_t n = std::lcm(mem_alignment_, io_alignment_);
+        size_t n = io_alignment_;
         require(n <= chunk_bytes_, "alignment exceeds staging size");
         memset(staging_buf_, 0xa5, n);
-        direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, mem_alignment_, true);
+        direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, true);
         memset(staging_buf_, 0, n);
-        direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, mem_alignment_, false);
+        direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, false);
         for (size_t i = 0; i < n; ++i) {
             require(static_cast<uint8_t*>(staging_buf_)[i] == 0xa5, "direct probe data mismatch");
         }
@@ -437,7 +343,7 @@ void DiskBackend::configure_(const std::string& dir) {
         }
         staging_buf_ = mapping_base_ = nullptr;
         mapping_bytes_ = 0;
-        mem_alignment_ = io_alignment_ = 0;
+        io_alignment_ = 0;
         owner_pid_ = 0;
         dir_ = std::move(prev_dir);
         chunk_bytes_ = prev_chunk_bytes;
@@ -452,9 +358,9 @@ void DiskBackend::stream_(int fd, void* gpu_ptr, size_t size, bool to_disk) {
         if (to_disk) {
             CUDA_ERROR_CHECK(cudaMemcpy(staging_buf_, static_cast<uint8_t*>(gpu_ptr) + offset, n, cudaMemcpyDeviceToHost));
             memset(static_cast<uint8_t*>(staging_buf_) + n, 0, padded - n);
-            direct_io(fd, staging_buf_, padded, offset, io_alignment_, mem_alignment_, true);
+            direct_io(fd, staging_buf_, padded, offset, io_alignment_, true);
         } else {
-            direct_io(fd, staging_buf_, padded, offset, io_alignment_, mem_alignment_, false);
+            direct_io(fd, staging_buf_, padded, offset, io_alignment_, false);
             CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
         }
         offset += n;

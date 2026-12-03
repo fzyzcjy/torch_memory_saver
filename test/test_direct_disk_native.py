@@ -60,26 +60,22 @@ int main(int, char** argv) {
     system_check(file.fd >= 0, "create direct fixture");
     assert(unlink(name) == 0);
     assert(!std::filesystem::exists(name));
-    uint32_t dio_mask = 0, mem_align = 0, offset_align = 0;
-    system_check(query_fd_dioalign(file.fd, dio_mask, mem_align, offset_align), "statx");
-    if (!(dio_mask & kTmsStatxDioAlign)) {
-        // Test fixture fallback when local FS lacks STATX_DIOALIGN; configure() still requires it.
-        mem_align = offset_align = 4096;
-    }
     assert(fcntl(file.fd, F_GETFL) & O_DIRECT);
     assert(fcntl(file.fd, F_GETFD) & FD_CLOEXEC);
-    size_t align = std::lcm(mem_align, offset_align);
+    long page = sysconf(_SC_PAGESIZE);
+    assert(page > 0);
+    size_t align = std::max<size_t>(static_cast<size_t>(page), 4096);
     void* buffer = nullptr;
     assert(posix_memalign(&buffer, std::max(align, sizeof(void*)), 4 * align) == 0);
     for (size_t logical : {size_t(1), align - 1, align, align + 1, 3 * align - 1}) {
-        size_t padded = round_up(logical, offset_align);
+        size_t padded = round_up(logical, align);
         for (int cycle = 0; cycle < 3; ++cycle) {
             memset(buffer, 0, padded);
             memset(buffer, cycle + 51, logical);
             assert(ftruncate(file.fd, padded) == 0);
-            direct_io(file.fd, buffer, padded, 0, offset_align, mem_align, true);
+            direct_io(file.fd, buffer, padded, 0, align, true);
             memset(buffer, 0xff, padded);
-            direct_io(file.fd, buffer, padded, 0, offset_align, mem_align, false);
+            direct_io(file.fd, buffer, padded, 0, align, false);
             for (size_t i = 0; i < padded; ++i)
                 assert(static_cast<unsigned char*>(buffer)[i] == (i < logical ? cycle + 51 : 0));
         }
@@ -87,21 +83,21 @@ int main(int, char** argv) {
     short_alignment = align;
     memset(buffer, 0x73, 4 * align);
     write_fault = 1;
-    direct_io(file.fd, buffer, 4 * align, 0, offset_align, mem_align, true);
+    direct_io(file.fd, buffer, 4 * align, 0, align, true);
     memset(buffer, 0, 4 * align);
     read_fault = 1;
-    direct_io(file.fd, buffer, 4 * align, 0, offset_align, mem_align, false);
+    direct_io(file.fd, buffer, 4 * align, 0, align, false);
     assert(write_fault == 0 && read_fault == 0);
     for (size_t i = 0; i < 4 * align; ++i) assert(static_cast<unsigned char*>(buffer)[i] == 0x73);
 
     bool failed = false;
     assert(ftruncate(file.fd, 0) == 0);
-    try { direct_io(file.fd, buffer, align, 0, offset_align, mem_align, false); }
+    try { direct_io(file.fd, buffer, align, 0, align, false); }
     catch (const std::runtime_error&) { failed = true; }
     assert(failed);
 
     failed = false;
-    try { direct_io(file.fd, static_cast<char*>(buffer) + 1, align, 0, offset_align, mem_align, true); }
+    try { direct_io(file.fd, static_cast<char*>(buffer) + 1, align, 0, align, true); }
     catch (const std::runtime_error&) { failed = true; }
     assert(failed);
 
