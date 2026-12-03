@@ -19,13 +19,17 @@
 #include <sched.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#if defined(__linux__)
 #include <sys/vfs.h>
+#endif
+#if defined(USE_CUDA) && defined(__linux__)
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <linux/mempolicy.h>
+#endif
 
 namespace {
-#if defined(__linux__)
+#if defined(__linux__) && (defined(USE_CUDA) || defined(TMS_TEST_DIRECT_IO_HELPERS))
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
 #endif
@@ -110,6 +114,7 @@ void system_check(bool ok, const char* operation) {
     if (!ok) throw std::runtime_error(std::string("direct disk backup: ") + operation + ": " + strerror(errno));
 }
 
+#if (defined(USE_CUDA) && defined(__linux__)) || defined(TMS_TEST_DIRECT_IO_HELPERS)
 size_t round_up(size_t n, size_t a) {
     require(a && n <= std::numeric_limits<size_t>::max() - (a - 1), "size/alignment overflow");
     return (n + a - 1) / a * a;
@@ -133,6 +138,54 @@ void direct_io(int fd, void* buf, size_t n, size_t offset, size_t alignment,
                 "unaligned short direct I/O; refusing buffered fallback");
     }
 }
+#endif
+
+#if !defined(USE_CUDA) || !defined(__linux__)
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
+#ifndef RAMFS_MAGIC
+#define RAMFS_MAGIC 0x858458f6
+#endif
+
+void pwrite_all(int fd, const void* buf, size_t n, off_t offset) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = pwrite(fd, static_cast<const uint8_t*>(buf) + done, n - done, offset + static_cast<off_t>(done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            system_check(false, "pwrite to disk backup file");
+        }
+        require(w > 0, "pwrite to disk backup file returned 0");
+        done += static_cast<size_t>(w);
+    }
+}
+
+void pread_all(int fd, void* buf, size_t n, off_t offset) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fd, static_cast<uint8_t*>(buf) + done, n - done, offset + static_cast<off_t>(done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            system_check(false, "pread from disk backup file");
+        }
+        require(r > 0, "pread from disk backup file returned 0 (unexpected EOF)");
+        done += static_cast<size_t>(r);
+    }
+}
+
+void drop_page_cache(int fd, size_t size, bool sync) {
+    if (sync) {
+        (void)fsync(fd);
+    }
+#if defined(__linux__)
+    (void)posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_DONTNEED);
+#else
+    (void)fd;
+    (void)size;
+#endif
+}
+#endif
 
 std::string json_string(const std::string& value) {
     std::string out = "\"";
@@ -265,8 +318,12 @@ void DiskBackend::set_dir(const std::string& dir) {
     require(!ec && std::filesystem::exists(st) && std::filesystem::is_directory(probe, ec) && !ec,
             "disk backup directory must be a directory");
     dir_ = dir;
+#if !defined(USE_CUDA) || !defined(__linux__)
+    checked_fs_ = false;
+#endif
 }
 
+#if defined(USE_CUDA) && defined(__linux__)
 void DiskBackend::require_configured(int cuda_device) {
     try {
         if (!configured_) {
@@ -285,7 +342,6 @@ void DiskBackend::check_fd_(int fd) {
     int descriptor_flags = fcntl(fd, F_GETFD);
     system_check(flags >= 0 && descriptor_flags >= 0, "fcntl");
     require((flags & O_DIRECT) && (descriptor_flags & FD_CLOEXEC), "O_DIRECT/FD_CLOEXEC missing");
-#if defined(__linux__)
     uint32_t stx_mask = 0;
     uint32_t dio_mem_align = 0;
     uint32_t dio_offset_align = 0;
@@ -301,15 +357,11 @@ void DiskBackend::check_fd_(int fd) {
         mem_alignment_ = dio_mem_align;
         io_alignment_ = dio_offset_align;
     }
-#else
-    require(false, "STATX_DIOALIGN requires Linux");
-#endif
     last_fd_flags_ = flags;
     last_fd_descriptor_flags_ = descriptor_flags;
 }
 
 void DiskBackend::ensure_staging_buf_() {
-#if defined(USE_CUDA) && defined(__linux__)
     require(owns_process_resources_(), "inherited pre-fork disk backend cannot allocate staging buffer in child");
     if (mapping_base_ != nullptr && staging_buf_ != nullptr) return;
     long page = sysconf(_SC_PAGESIZE);
@@ -375,9 +427,6 @@ void DiskBackend::ensure_staging_buf_() {
         mapping_bytes_ = 0;
         throw;
     }
-#else
-    require(false, "NUMA-bound direct disk backup requires Linux CUDA");
-#endif
 }
 
 void DiskBackend::configure(
@@ -386,10 +435,6 @@ void DiskBackend::configure(
     int cuda_device) {
     require(!dir.empty(), "disk backup directory must be nonempty");
     require(numa_node == kAutoNumaNode || (numa_node >= 0 && numa_node < 1048576), "invalid NUMA node");
-#if !defined(USE_CUDA) || !defined(__linux__)
-    (void)cuda_device;
-    require(false, "NUMA-bound direct disk backup requires Linux CUDA");
-#else
     int resolved_numa = numa_node == kAutoNumaNode ? detect_cuda_device_numa_node(cuda_device) : numa_node;
     require(resolved_numa >= 0 && resolved_numa < 1048576, "invalid NUMA node");
     if (configured_) {
@@ -477,7 +522,6 @@ void DiskBackend::configure(
         chunk_bytes_ = prev_chunk_bytes;
         throw;
     }
-#endif
 }
 
 void DiskBackend::stream_(int fd, void* gpu_ptr, size_t size, bool to_disk) {
@@ -602,3 +646,195 @@ std::string DiskBackend::info() const {
         << ",\"readonly_skipped_pauses\":" << readonly_skipped_pauses_ << "}";
     return out.str();
 }
+#else
+void DiskBackend::require_configured(int cuda_device) {
+    (void)cuda_device;
+}
+
+std::string DiskBackend::effective_dir_() const {
+    return dir_.empty() ? std::string("/tmp") : dir_;
+}
+
+void DiskBackend::ensure_staging_buf_() {
+    if (chunk_bytes_ == 0) {
+        chunk_bytes_ = compute_disk_chunk_bytes_from_env();
+    }
+    if (staging_buf_ == nullptr) {
+        CUDA_ERROR_CHECK(cudaMallocHost(&staging_buf_, chunk_bytes_));
+        require(staging_buf_ != nullptr, "failed to allocate pinned disk staging buffer");
+    }
+}
+
+void DiskBackend::warn_once_if_not_real_disk_() {
+    if (checked_fs_) return;
+    checked_fs_ = true;
+#if defined(__linux__)
+    const std::string base = effective_dir_();
+    struct statfs sfs{};
+    if (statfs(base.c_str(), &sfs) == 0 &&
+        (sfs.f_type == TMPFS_MAGIC || sfs.f_type == RAMFS_MAGIC)) {
+        std::cerr << "[torch_memory_saver.cpp] WARNING: disk backup dir '" << base
+                  << "' is tmpfs/ramfs; backups live in RAM and do not bound host memory. "
+                  << "Point TMS_DISK_BACKUP_DIR at a real disk mount." << std::endl;
+    }
+#endif
+}
+
+int DiskBackend::create_slot_file_(DiskBackupSlot& slot, size_t size) {
+    const std::string base = effective_dir_();
+    warn_once_if_not_real_disk_();
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+
+    std::string tmpl = base + "/tms_XXXXXX";
+    int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
+    system_check(fd >= 0, "create buffered disk backup file");
+    try {
+        if (size > 0) {
+#if defined(__linux__)
+            int fret = ::posix_fallocate(fd, 0, static_cast<off_t>(size));
+            if (fret != 0) {
+                if (fret == EOPNOTSUPP || fret == ENOTSUP || fret == EINVAL) {
+                    system_check(::ftruncate(fd, static_cast<off_t>(size)) == 0, "ftruncate buffered slot");
+                } else {
+                    errno = fret;
+                    system_check(false, "posix_fallocate buffered slot");
+                }
+            }
+#else
+            system_check(::ftruncate(fd, static_cast<off_t>(size)) == 0, "ftruncate buffered slot");
+#endif
+        }
+        slot.path = std::move(tmpl);
+        return fd;
+    } catch (...) {
+        (void)::close(fd);
+        (void)::unlink(tmpl.c_str());
+        throw;
+    }
+}
+
+int DiskBackend::open_slot_file_(const DiskBackupSlot& slot) {
+    int fd = ::open(slot.path.c_str(), O_RDONLY | O_CLOEXEC);
+    system_check(fd >= 0, "open buffered disk backup file");
+    return fd;
+}
+
+void DiskBackend::configure(
+    const std::string& dir,
+    int numa_node,
+    int cuda_device) {
+    require(!dir.empty(), "disk backup directory must be nonempty");
+    require(numa_node == kAutoNumaNode || (numa_node >= 0 && numa_node < 1048576), "invalid NUMA node");
+    (void)cuda_device;
+    require(false, "NUMA-bound direct disk backup requires Linux CUDA");
+}
+
+void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
+    try {
+        ensure_staging_buf_();
+        require(!slot.populated && slot.path.empty(), "disk backup slot already populated");
+        require(size <= static_cast<size_t>(std::numeric_limits<off_t>::max()), "file size overflow");
+        int fd = create_slot_file_(slot, size);
+        try {
+            for (size_t offset = 0; offset < size;) {
+                size_t n = std::min(chunk_bytes_, size - offset);
+                CUDA_ERROR_CHECK(cudaMemcpy(staging_buf_, static_cast<uint8_t*>(gpu_ptr) + offset, n, cudaMemcpyDeviceToHost));
+                pwrite_all(fd, staging_buf_, n, static_cast<off_t>(offset));
+                offset += n;
+            }
+            drop_page_cache(fd, size, /*sync=*/true);
+            int close_rc = ::close(fd);
+            fd = -1;
+            system_check(close_rc == 0, "close buffered slot after write");
+        } catch (...) {
+            if (fd >= 0) {
+                (void)::close(fd);
+            }
+            if (!slot.path.empty()) {
+                (void)::unlink(slot.path.c_str());
+                slot.path.clear();
+            }
+            throw;
+        }
+        ++active_slots_;
+        active_padded_bytes_ += size;
+        logical_write_bytes_ += size;
+        padded_write_bytes_ += size;
+        slot.logical_bytes = size;
+        slot.padded_bytes = size;
+        slot.populated = true;
+    } catch (const std::exception& e) {
+        SIMPLE_CHECK(false, e.what());
+    }
+}
+
+void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
+    try {
+        ensure_staging_buf_();
+        require(slot.populated && !slot.path.empty() && slot.logical_bytes == size,
+                "missing/mismatched disk backup");
+        int fd = open_slot_file_(slot);
+        try {
+            for (size_t offset = 0; offset < size;) {
+                size_t n = std::min(chunk_bytes_, size - offset);
+                pread_all(fd, staging_buf_, n, static_cast<off_t>(offset));
+                CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
+                offset += n;
+            }
+            drop_page_cache(fd, size, /*sync=*/false);
+            int close_rc = ::close(fd);
+            fd = -1;
+            system_check(close_rc == 0, "close buffered slot after read");
+        } catch (...) {
+            if (fd >= 0) {
+                (void)::close(fd);
+            }
+            throw;
+        }
+        logical_read_bytes_ += size;
+        padded_read_bytes_ += size;
+    } catch (const std::exception& e) {
+        SIMPLE_CHECK(false, e.what());
+    }
+}
+
+void DiskBackend::release(DiskBackupSlot& slot) {
+    if (!slot.path.empty()) {
+        (void)::unlink(slot.path.c_str());
+        if (slot.populated) {
+            SIMPLE_CHECK(
+                active_slots_ > 0 && active_padded_bytes_ >= slot.padded_bytes,
+                "disk backup active counter underflow");
+            active_padded_bytes_ -= slot.padded_bytes;
+            --active_slots_;
+        }
+        slot.path.clear();
+        slot.logical_bytes = 0;
+        slot.padded_bytes = 0;
+        slot.populated = false;
+    }
+}
+
+std::string DiskBackend::info() const {
+    const bool has_staging = staging_buf_ != nullptr;
+    std::ostringstream out;
+    out << "{\"direct\":false"
+        << ",\"directory\":" << json_string(effective_dir_())
+        << ",\"process_directory\":\"\""
+        << ",\"staging_address\":" << (has_staging ? reinterpret_cast<uintptr_t>(staging_buf_) : 0)
+        << ",\"staging_bytes\":" << (has_staging ? chunk_bytes_ : 0)
+        << ",\"requested_numa_node\":-1"
+        << ",\"observed_numa_nodes\":[]"
+        << ",\"page_bytes\":0"
+        << ",\"memory_alignment\":0,\"io_alignment\":0"
+        << ",\"alignment_source\":\"buffered\""
+        << ",\"fd_flags\":0,\"fd_descriptor_flags\":0"
+        << ",\"active_slots\":" << active_slots_ << ",\"active_padded_bytes\":" << active_padded_bytes_
+        << ",\"logical_write_bytes\":" << logical_write_bytes_ << ",\"padded_write_bytes\":" << padded_write_bytes_
+        << ",\"logical_read_bytes\":" << logical_read_bytes_ << ",\"padded_read_bytes\":" << padded_read_bytes_
+        << ",\"readonly_skipped_write_bytes\":" << readonly_skipped_write_bytes_
+        << ",\"readonly_skipped_pauses\":" << readonly_skipped_pauses_ << "}";
+    return out.str();
+}
+#endif

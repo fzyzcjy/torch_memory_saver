@@ -112,8 +112,134 @@ int main(int, char** argv) {
 ''', encoding="utf-8")
     binary = tmp_path / "direct"
     _run_cmd(
-        ["g++", "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-DUSE_XPU",
+        ["g++", "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror",
+         "-DUSE_XPU", "-DTMS_TEST_DIRECT_IO_HELPERS",
          "-I", str(root), str(source), "-Wl,--wrap=pwrite", "-Wl,--wrap=pread", "-o", str(binary)]
+    )
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir:
+        env = {k: v for k, v in os.environ.items() if k != "TMS_DISK_BACKUP_DIR"}
+        _run_cmd([str(binary), disk_dir], env=env)
+
+
+def test_native_buffered_disk_fallback(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    stub_inc = tmp_path / "stub_inc"
+    stub_inc.mkdir()
+    (stub_inc / "cn_api.h").write_text(r'''
+#pragma once
+#include <cstdint>
+typedef int CNresult;
+typedef uint64_t CNaddr;
+typedef int CNdev;
+typedef uint64_t CNmemGenericAllocationHandle;
+#define CN_SUCCESS 0
+#define CN_MEMORY_ERROR_OUT_OF_MEMORY 2
+#define CN_MEM_ALLOCATION_TYPE_DEFAULT 0
+#define CN_MEM_LOCATION_TYPE_DEVICE 0
+#define CN_MEM_HANDLE_TYPE_NONE 0
+#define CN_MEM_ALLOC_GRANULARITY_MINIMUM 0
+#define CN_MEM_ACCESS_FLAGS_PROT_READWRITE 0
+struct CNmemLocation { int type; int id; };
+struct CNmemAllocationProp { int type; CNmemLocation location; int requestedHandleTypes; };
+struct CNmemAccessDesc { CNmemLocation location; int accessFlags; };
+inline CNresult cnGetErrorString(CNresult, const char** s) { *s = "ok"; return CN_SUCCESS; }
+inline CNresult cnMemCreate(CNmemGenericAllocationHandle*, size_t, const CNmemAllocationProp*, unsigned int) { return CN_SUCCESS; }
+inline CNresult cnMemGetAllocationGranularity(size_t* g, const CNmemAllocationProp*, int) { *g = 4096; return CN_SUCCESS; }
+inline CNresult cnMemSetAccess(CNaddr, size_t, const CNmemAccessDesc*, size_t) { return CN_SUCCESS; }
+inline CNresult cnCtxGetDevice(CNdev* d) { *d = 0; return CN_SUCCESS; }
+inline CNresult cnDeviceGet(CNdev* d, int ord) { *d = ord; return CN_SUCCESS; }
+inline CNresult cnMemAddressReserve(CNaddr*, size_t, size_t, CNaddr, unsigned long long) { return CN_SUCCESS; }
+inline CNresult cnMemAddressFree(CNaddr, size_t) { return CN_SUCCESS; }
+inline CNresult cnMemMap(CNaddr, size_t, size_t, CNmemGenericAllocationHandle, unsigned long long) { return CN_SUCCESS; }
+inline CNresult cnMemUnmap(CNaddr, size_t) { return CN_SUCCESS; }
+inline CNresult cnMemRelease(CNmemGenericAllocationHandle) { return CN_SUCCESS; }
+''', encoding="utf-8")
+    (stub_inc / "cnrt.h").write_text(r'''
+#pragma once
+#include <cstdlib>
+#include <cstring>
+typedef int cnrtRet_t;
+typedef void* cnrtQueue_t;
+typedef int cnrtMemTransDir_t;
+#define cnrtSuccess 0
+#define cnrtErrorNoMem 2
+#define cnrtMemcpyDevToHost 0
+#define cnrtMemcpyHostToDev 1
+inline const char* cnrtGetErrorStr(cnrtRet_t) { return "stub"; }
+inline cnrtRet_t cnrtMalloc(void**, size_t) { return cnrtSuccess; }
+inline cnrtRet_t cnrtFree(void*) { return cnrtSuccess; }
+inline cnrtRet_t cnrtHostMalloc(void** p, size_t sz) {
+    *p = std::malloc(sz);
+    return *p ? cnrtSuccess : cnrtErrorNoMem;
+}
+inline cnrtRet_t cnrtFreeHost(void* p) { std::free(p); return cnrtSuccess; }
+inline cnrtRet_t cnrtMemGetInfo(size_t*, size_t*) { return cnrtSuccess; }
+inline cnrtRet_t cnrtSyncDevice() { return cnrtSuccess; }
+inline cnrtRet_t cnrtGetDevice(int* d) { *d = 0; return cnrtSuccess; }
+inline cnrtRet_t cnrtSetDevice(int) { return cnrtSuccess; }
+inline cnrtRet_t cnrtMemcpy(void* dst, void* src, size_t sz, cnrtMemTransDir_t) {
+    if (sz > 0) std::memcpy(dst, src, sz);
+    return cnrtSuccess;
+}
+''', encoding="utf-8")
+    source = tmp_path / "buffered.cpp"
+    source.write_text(r'''
+#include "csrc/disk_backend.cpp"
+#include <cassert>
+#include <cstring>
+#include <vector>
+
+int main(int, char** argv) {
+    std::string dir(argv[1]);
+    DiskBackend backend(compute_disk_backup_dir_from_env(), 1024);
+
+    std::string init_info = backend.info();
+    assert(init_info.find("\"direct\":false") != std::string::npos);
+    assert(init_info.find("\"directory\":\"/tmp\"") != std::string::npos);
+    assert(init_info.find("\"alignment_source\":\"buffered\"") != std::string::npos);
+
+    bool rejected = false;
+    try { backend.configure(dir, DiskBackend::kAutoNumaNode, 0); }
+    catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()).find("requires Linux CUDA") != std::string::npos;
+    }
+    assert(rejected);
+
+    backend.set_dir(dir);
+    backend.require_configured(0);
+    assert(backend.info().find("\"directory\":" + json_string(dir)) != std::string::npos);
+
+    const size_t total = 2500;  // spans 3 chunks (1024 + 1024 + 452 tail)
+    std::vector<uint8_t> gpu_buf(total);
+    for (size_t i = 0; i < total; ++i) gpu_buf[i] = static_cast<uint8_t>((i * 31 + 7) & 0xff);
+
+    DiskBackupSlot slot;
+    backend.offload(gpu_buf.data(), total, slot);
+    assert(slot.populated && !slot.path.empty() && slot.logical_bytes == total);
+    assert(std::filesystem::exists(slot.path));
+    assert(backend.info().find("\"active_slots\":1") != std::string::npos);
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        std::fill(gpu_buf.begin(), gpu_buf.end(), static_cast<uint8_t>(0xfe - cycle));
+        backend.onload(gpu_buf.data(), total, slot);
+        for (size_t i = 0; i < total; ++i) {
+            assert(gpu_buf[i] == static_cast<uint8_t>((i * 31 + 7) & 0xff));
+        }
+    }
+
+    std::string spill_path = slot.path;
+    backend.release(slot);
+    assert(!slot.populated && slot.path.empty());
+    assert(!std::filesystem::exists(spill_path));
+    assert(backend.info().find("\"active_slots\":0") != std::string::npos);
+    assert(backend.info().find("\"active_padded_bytes\":0") != std::string::npos);
+    return 0;
+}
+''', encoding="utf-8")
+    binary = tmp_path / "buffered"
+    _run_cmd(
+        ["g++", "-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-DUSE_MLU",
+         "-I", str(stub_inc), "-I", str(root), str(source), "-o", str(binary)]
     )
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir:
         env = {k: v for k, v in os.environ.items() if k != "TMS_DISK_BACKUP_DIR"}
@@ -125,6 +251,7 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
     from torch_memory_saver.binary_wrapper import _setup_function_signatures
     from torch_memory_saver.entrypoint import (
         TorchMemorySaver,
+        _TorchMemorySaverImpl,
         _torch_supports_detached_mempool_free,
         _validate_region_args,
     )
@@ -224,6 +351,19 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
         _setup_function_signatures(
             SimpleNamespace(**{name: SimpleNamespace() for name in req_symbols if name != "tms_set_first_pause_only"})
         )
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
+    with pytest.raises(NotImplementedError, match="Intel XPU"):
+        _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=True))
+    monkeypatch.setattr(torch.version, "hip", "6.4.0")
+    with pytest.raises(NotImplementedError, match="ROCm < 7.0"):
+        _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
+    monkeypatch.setattr(torch.version, "hip", "7.0.0")
+    _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False))
+    monkeypatch.setattr(torch.version, "hip", None)
+    _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False, _is_musa=True))
+    _TorchMemorySaverImpl._check_disk_capabilities(SimpleNamespace(_is_xpu=False, _is_musa=False))
 
 
 def test_extension_symbol_visibility():

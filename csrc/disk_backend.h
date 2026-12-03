@@ -49,8 +49,16 @@ private:
     bool matches_configured_dir_(const std::string& dir) const noexcept;
     bool owns_process_resources_() const noexcept;
     void ensure_staging_buf_();
+#if defined(USE_CUDA) && defined(__linux__)
     void check_fd_(int fd);
     void stream_(int fd, void* gpu_ptr, size_t size, bool to_disk);
+#else
+    std::string effective_dir_() const;
+    void warn_once_if_not_real_disk_();
+    int create_slot_file_(DiskBackupSlot& slot, size_t size);
+    int open_slot_file_(const DiskBackupSlot& slot);
+    bool checked_fs_ = false;
+#endif
 
     std::string dir_;
     std::string proc_dir_;

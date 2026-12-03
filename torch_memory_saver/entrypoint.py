@@ -137,10 +137,12 @@ class TorchMemorySaver:
 
         enable_disk_backup spills paused memory to files instead of a CPU
         buffer; mutually exclusive with enable_cpu_backup. On Linux CUDA this
-        routes through O_DIRECT NUMA-bound disk offload; configure a directory
+        routes through O_DIRECT NUMA-bound disk offload (configure a directory
         first via `configure_direct_disk_backup()`, `set_disk_backup_dir()`, or
-        `TMS_DISK_BACKUP_DIR` (placement is process-global, not region-scoped,
-        and must be a real disk mount). Unsupported on ROCm, XPU, MUSA, and MLU.
+        `TMS_DISK_BACKUP_DIR`; placement is process-global and must be a real
+        disk mount). On ROCm 7.0+, MUSA, and MLU it uses buffered pread/pwrite
+        with a pinned staging buffer and defaults to `/tmp`. Unsupported on XPU
+        and legacy ROCm < 7.0.
 
         cpu_backup_backend selects the host shadow when enable_cpu_backup is True:
         "pinned" (default; cudaMallocHost/hipHostMalloc/musaMallocHost) or "mmap"
@@ -276,7 +278,7 @@ class TorchMemorySaver:
             return _read_disk_backup_info(self._impl._binary_wrapper.cdll)
 
     def set_disk_backup_dir(self, path: str) -> None:
-        """Set the directory placement for direct disk backup."""
+        """Set the directory placement for disk backup."""
         encoded_path = _encode_utf8_path(path)
         self._ensure_initialized()
         with _DISK_CONFIG_LOCK:
@@ -392,16 +394,10 @@ class _TorchMemorySaverImpl:
         self._first_pause_pools.clear()
 
     def _check_disk_capabilities(self) -> None:
-        if (
-            sys.platform != "linux"
-            or self._is_xpu
-            or self._is_musa
-            or is_mlu()
-            or torch.version.hip
-        ):
-            raise NotImplementedError(
-                "TorchMemorySaver direct disk backup is only supported on Linux CUDA."
-            )
+        if self._is_xpu:
+            raise NotImplementedError("TorchMemorySaver disk backup is not supported on Intel XPU.")
+        if torch.version.hip and TorchVersion(str(torch.version.hip)) < (7, 0):
+            raise NotImplementedError("TorchMemorySaver disk backup is not supported on ROCm < 7.0.")
 
     def _check_first_pause_capabilities(self) -> None:
         if not self._binary_wrapper.cdll.tms_supports_first_pause_only():

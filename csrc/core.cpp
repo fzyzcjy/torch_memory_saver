@@ -106,9 +106,6 @@ cudaError_t TorchMemorySaver::malloc(
     return XPUImplementation::xpu_malloc(ptr, device, raw_size, tag, enable_cpu_backup, allocation_metadata_, allocator_metadata_mutex_);
 
 #else
-#if !defined(USE_CUDA) || !defined(__linux__)
-    SIMPLE_CHECK(!enable_disk_backup, "direct disk backup requires Linux CUDA");
-#endif
 #if defined(USE_MUSA) || defined(USE_MLU)
     SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on MUSA or MLU");
 #endif
