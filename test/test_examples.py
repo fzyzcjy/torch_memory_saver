@@ -135,8 +135,8 @@ def test_disk_backup(hook_mode):
     reason="Direct disk backup is Linux CUDA-only",
 )
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
-def test_disk_backup_auto_numa_and_multi_instance(hook_mode):
-    _test_core(disk_backup.run_auto_numa_and_multi_instance, hook_mode=hook_mode)
+def test_disk_backup_multi_instance_and_first_pause(hook_mode):
+    _test_core(disk_backup.run_multi_instance_and_first_pause, hook_mode=hook_mode)
 
 
 @_skip_on_xpu

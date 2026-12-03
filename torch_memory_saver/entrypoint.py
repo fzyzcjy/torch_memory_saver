@@ -79,8 +79,8 @@ def _require_disk_configured(cdll) -> None:
     disk_info = _read_disk_backup_info(cdll)
     if not disk_info.get("direct") and not (disk_info.get("directory") or ""):
         raise RuntimeError(
-            "configure disk backup first: call configure_direct_disk_backup(path), "
-            "set_disk_backup_dir(path), or set TMS_DISK_BACKUP_DIR"
+            "configure disk backup first: call set_disk_backup_dir(path) "
+            "or set TMS_DISK_BACKUP_DIR"
         )
 
 
@@ -102,12 +102,11 @@ class TorchMemorySaver:
 
         enable_disk_backup spills paused memory to files instead of a CPU
         buffer; mutually exclusive with enable_cpu_backup. On Linux CUDA this
-        routes through O_DIRECT NUMA-bound disk offload (configure a directory
-        first via `configure_direct_disk_backup()`, `set_disk_backup_dir()`, or
-        `TMS_DISK_BACKUP_DIR`; placement is process-global and must be a real
-        disk mount). On ROCm 7.0+, MUSA, and MLU it uses buffered pread/pwrite
-        with a pinned staging buffer and defaults to `/tmp`. Unsupported on XPU
-        and legacy ROCm < 7.0.
+        routes through O_DIRECT disk offload (configure a directory first via
+        `set_disk_backup_dir()` or `TMS_DISK_BACKUP_DIR`; placement is
+        process-global and must be a real disk mount). On ROCm 7.0+, MUSA, and
+        MLU it uses buffered pread/pwrite with a pinned staging buffer and
+        defaults to `/tmp`. Unsupported on XPU and legacy ROCm < 7.0.
 
         cpu_backup_backend selects the host shadow when enable_cpu_backup is True:
         "pinned" (default; cudaMallocHost/hipHostMalloc/musaMallocHost) or "mmap"
@@ -216,24 +215,6 @@ class TorchMemorySaver:
     def get_cpu_backup(self, x: torch.Tensor, zero_copy: bool = False):
         self._ensure_initialized()
         return self._impl.get_cpu_backup(x, zero_copy=zero_copy)
-
-    def configure_direct_disk_backup(
-        self, path: str, *, numa_node: Optional[int] = None
-    ) -> None:
-        """Validate O_DIRECT reads/writes and pin one NUMA-bound staging buffer."""
-        encoded_path = _encode_cstr(path, "path")
-        if numa_node is None:
-            c_numa_node = -1
-        elif isinstance(numa_node, bool) or not isinstance(numa_node, int) or not 0 <= numa_node < 1048576:
-            raise ValueError("numa_node must be a nonnegative Linux NUMA node id or None")
-        else:
-            c_numa_node = numa_node
-        self._ensure_initialized()
-        error = self._impl._binary_wrapper.cdll.tms_configure_direct_disk_backup(
-            encoded_path, c_numa_node
-        )
-        if error is not None:
-            raise RuntimeError(error.decode("utf-8", errors="replace"))
 
     def _get_disk_backup_info(self) -> dict:
         """Internal diagnostic helper returning native capability, placement, fd flags, and I/O counters."""

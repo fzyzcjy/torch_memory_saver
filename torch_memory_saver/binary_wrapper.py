@@ -56,8 +56,6 @@ def _setup_function_signatures(cdll):
     cdll.tms_set_disk_backup_dir.restype = None
     cdll.tms_set_disk_backup_dir_checked.argtypes = [ctypes.c_char_p]
     cdll.tms_set_disk_backup_dir_checked.restype = ctypes.c_char_p
-    cdll.tms_configure_direct_disk_backup.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    cdll.tms_configure_direct_disk_backup.restype = ctypes.c_char_p
     cdll.tms_get_disk_backup_info.argtypes = []
     cdll.tms_get_disk_backup_info.restype = ctypes.c_char_p
     cdll.tms_pause.argtypes = [ctypes.c_char_p]

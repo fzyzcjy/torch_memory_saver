@@ -1,4 +1,3 @@
-import ctypes
 import fcntl
 import gc
 import logging
@@ -7,58 +6,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Optional
 
 import torch
 
 from torch_memory_saver import TorchMemorySaver, torch_memory_saver
 from torch_memory_saver.entrypoint import _torch_supports_detached_mempool_free
 from torch_memory_saver.testing_utils import empty_cache, get_device, is_mlu
-
-
-def _find_loaded_cudart_path() -> Optional[str]:
-    try:
-        with open("/proc/self/maps", encoding="utf-8") as f:
-            for line in f:
-                parts = line.split()
-                if parts and "libcudart.so" in parts[-1]:
-                    return parts[-1]
-    except OSError:
-        return None
-    return None
-
-
-def _expected_numa_for_device(device: int) -> int:
-    cuda_ver = getattr(torch.version, "cuda", None) or "12"
-    cuda_major = cuda_ver.split(".", 1)[0]
-    candidates = [None]
-    mapped = _find_loaded_cudart_path()
-    if mapped:
-        candidates.append(mapped)
-    candidates.extend([f"libcudart.so.{cuda_major}", "libcudart.so"])
-
-    cudart = None
-    for candidate in candidates:
-        try:
-            lib = ctypes.CDLL(candidate)
-        except OSError:
-            continue
-        if hasattr(lib, "cudaDeviceGetPCIBusId"):
-            cudart = lib
-            break
-    assert cudart is not None, f"libcudart with cudaDeviceGetPCIBusId not found via {candidates}"
-    cudart.cudaDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
-    cudart.cudaDeviceGetPCIBusId.restype = ctypes.c_int
-    buf = ctypes.create_string_buffer(64)
-    assert cudart.cudaDeviceGetPCIBusId(buf, len(buf), device) == 0
-    bdf = buf.value.decode("ascii").lower()
-    if len(bdf) > 12 and bdf.startswith("0000") and bdf[8] == ":":
-        bdf = bdf[4:]
-    numa_path = f"/sys/bus/pci/devices/{bdf}/numa_node"
-    assert os.path.exists(numa_path), f"NUMA sysfs entry not found at {numa_path}"
-    with open(numa_path, encoding="utf-8") as f:
-        node = int(f.read().strip())
-    return 0 if node < 0 else node
 
 
 def run(hook_mode: str):
@@ -68,17 +21,7 @@ def run(hook_mode: str):
     device = get_device()
 
     disk_dir = tempfile.mkdtemp(prefix="tms_disk_backup_", dir=os.environ.get("TMS_TEST_DISK_DIR"))
-    node_env = os.environ.get("TMS_TEST_NUMA_NODE")
-    node = int(node_env) if node_env is not None else _expected_numa_for_device(torch.cuda.current_device())
-    torch_memory_saver.configure_direct_disk_backup(disk_dir, numa_node=node)
-    info = torch_memory_saver._get_disk_backup_info()
-    assert "process_directory" not in info
-    assert info["direct"] and info["observed_numa_nodes"] == [node]
-    assert info["staging_address"] % info["memory_alignment"] == 0
-    assert info["staging_bytes"] == 1024 * 1024
-    assert info["fd_flags"] & os.O_DIRECT
-    assert info["fd_descriptor_flags"] & fcntl.FD_CLOEXEC
-    assert info["active_slots"] == 0 and info["active_padded_bytes"] == 0
+    torch_memory_saver.set_disk_backup_dir(disk_dir)
     try:
         _run(device, disk_dir)
     finally:
@@ -98,6 +41,15 @@ def _run(device: str, disk_dir: str):
 
     slot_padded_sizes = set()
     initial = torch_memory_saver._get_disk_backup_info()
+    assert "process_directory" not in initial
+    assert "requested_numa_node" not in initial
+    assert "observed_numa_nodes" not in initial
+    assert initial["direct"] is True
+    assert initial["staging_address"] % initial["memory_alignment"] == 0
+    assert initial["staging_bytes"] == 1024 * 1024
+    assert initial["fd_flags"] & os.O_DIRECT
+    assert initial["fd_descriptor_flags"] & fcntl.FD_CLOEXEC
+    assert initial["active_slots"] == 0 and initial["active_padded_bytes"] == 0
     logical_total = None
     for _ in range(3):
         previous = torch_memory_saver._get_disk_backup_info()
@@ -159,29 +111,34 @@ def _run(device: str, disk_dir: str):
     empty_cache()
 
 
-def run_auto_numa_and_multi_instance(hook_mode: str):
+def run_multi_instance_and_first_pause(hook_mode: str):
     os.environ["TMS_DISK_BACKUP_CHUNK_MB"] = "1"
     torch_memory_saver.hook_mode = hook_mode
     logging.basicConfig(level=logging.DEBUG, stream=sys.stdout)
 
-    expected_numa = _expected_numa_for_device(torch.cuda.current_device())
     with (
         tempfile.TemporaryDirectory(prefix="tms_disk_a_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as disk_dir,
         tempfile.TemporaryDirectory(prefix="tms_disk_b_", dir=os.environ.get("TMS_TEST_DISK_DIR")) as other_dir,
     ):
-        torch_memory_saver.configure_direct_disk_backup(disk_dir)
+        torch_memory_saver.set_disk_backup_dir(disk_dir)
+        with torch_memory_saver.region(tag="init_cfg", enable_disk_backup=True):
+            init_t = torch.empty((1024,), dtype=torch.float32, device="cuda")
+        del init_t
+        empty_cache()
+
         info1 = torch_memory_saver._get_disk_backup_info()
-        assert info1["direct"] is True and info1["observed_numa_nodes"] == [expected_numa]
+        assert info1["direct"] is True
+        assert "requested_numa_node" not in info1
+        assert "observed_numa_nodes" not in info1
 
         tms2 = TorchMemorySaver()
         tms2.hook_mode = hook_mode
-        tms2.configure_direct_disk_backup(disk_dir + "/")
+        tms2.set_disk_backup_dir(disk_dir + "/")
         assert tms2._get_disk_backup_info()["staging_address"] == info1["staging_address"]
 
         nonexistent = os.path.join(disk_dir, "never_created")
         for bad_call in (
-            lambda: tms2.configure_direct_disk_backup(other_dir),
-            lambda: tms2.configure_direct_disk_backup(disk_dir, numa_node=expected_numa + 1),
+            lambda: tms2.set_disk_backup_dir(other_dir),
             lambda: tms2.set_disk_backup_dir(nonexistent),
         ):
             try:

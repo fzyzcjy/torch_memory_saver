@@ -199,16 +199,11 @@ int main(int, char** argv) {
     assert(init_info.find("\"directory\":\"/tmp\"") != std::string::npos);
     assert(init_info.find("\"alignment_source\":\"buffered\"") != std::string::npos);
 
-    bool rejected = false;
-    try { backend.configure(dir, DiskBackend::kAutoNumaNode, 0); }
-    catch (const std::runtime_error& e) {
-        rejected = std::string(e.what()).find("requires Linux CUDA") != std::string::npos;
-    }
-    assert(rejected);
-
     backend.set_dir(dir);
-    backend.require_configured(0);
+    backend.require_configured();
     assert(backend.info().find("\"directory\":" + json_string(dir)) != std::string::npos);
+    assert(backend.info().find("\"requested_numa_node\"") == std::string::npos);
+    assert(backend.info().find("\"observed_numa_nodes\"") == std::string::npos);
 
     const size_t total = 2500;  // spans 3 chunks (1024 + 1024 + 452 tail)
     std::vector<uint8_t> gpu_buf(total);
@@ -293,6 +288,7 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
                 pass
 
     assert not hasattr(tms, "clear_disk_backup_dir")
+    assert not hasattr(tms, "configure_direct_disk_backup")
     assert not hasattr(tms, "get_disk_backup_info")
     assert callable(tms._get_disk_backup_info)
 
@@ -340,7 +336,7 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
         "tms_set_enable_disk_backup", "tms_get_enable_disk_backup",
         "tms_set_first_pause_only", "tms_get_first_pause_only", "tms_supports_first_pause_only",
         "tms_set_disk_backup_dir", "tms_set_disk_backup_dir_checked",
-        "tms_configure_direct_disk_backup", "tms_get_disk_backup_info",
+        "tms_get_disk_backup_info",
         "tms_pause", "tms_resume", "tms_affected_devices",
         "set_memory_margin_bytes", "tms_set_retain_cpu_backup",
         "tms_get_retain_cpu_backup", "tms_get_cpu_backup_pointer",

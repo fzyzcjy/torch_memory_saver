@@ -3,20 +3,16 @@
 #include "utils.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
-#include <vector>
 #include <fcntl.h>
-#include <sched.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #if defined(__linux__)
@@ -24,8 +20,6 @@
 #endif
 #if defined(USE_CUDA) && defined(__linux__)
 #include <sys/mman.h>
-#include <sys/syscall.h>
-#include <linux/mempolicy.h>
 #endif
 
 namespace {
@@ -220,32 +214,6 @@ std::string json_string(const std::string& value) {
 }
 
 #if defined(USE_CUDA) && defined(__linux__)
-int detect_cuda_device_numa_node(int cuda_device) {
-    int device = cuda_device;
-    if (device < 0) {
-        cudaError_t dev_err = cudaGetDevice(&device);
-        require(dev_err == cudaSuccess, std::string("cudaGetDevice: ") + cudaGetErrorString(dev_err));
-    }
-    char bus_id[64] = {};
-    cudaError_t err = cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device);
-    require(err == cudaSuccess, std::string("cudaDeviceGetPCIBusId: ") + cudaGetErrorString(err));
-    std::string bdf(bus_id);
-    for (char& c : bdf) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    // Normalize 8-digit PCI domain ("00000000:bb:dd.f") to Linux sysfs 4-digit ("0000:bb:dd.f").
-    if (bdf.size() > 12 && bdf.rfind("0000", 0) == 0 && bdf[8] == ':') {
-        bdf.erase(0, 4);
-    }
-    std::ifstream f("/sys/bus/pci/devices/" + bdf + "/numa_node");
-    require(f.is_open(), "cannot open NUMA sysfs for PCI device " + bdf);
-    int node = -1;
-    f >> node;
-    require(!f.fail(), "cannot parse NUMA sysfs for PCI device " + bdf);
-    // Linux reports -1 on single-socket or virtualized hosts without NUMA affinity.
-    return node < 0 ? 0 : node;
-}
-
 void reject_tmpfs_before_mkdir(const std::string& dir) {
     std::error_code ec;
     std::filesystem::path probe = std::filesystem::absolute(dir, ec);
@@ -350,13 +318,12 @@ void DiskBackend::set_dir(const std::string& dir) {
 }
 
 #if defined(USE_CUDA) && defined(__linux__)
-void DiskBackend::require_configured(int cuda_device) {
+void DiskBackend::require_configured() {
     try {
         if (!configured_) {
             require(!dir_.empty(),
-                    "configure disk backup first: call configure_direct_disk_backup(path), "
-                    "set_disk_backup_dir(path), or set TMS_DISK_BACKUP_DIR");
-            configure(dir_, kAutoNumaNode, cuda_device);
+                    "configure disk backup first: call set_disk_backup_dir(path) or set TMS_DISK_BACKUP_DIR");
+            configure_(dir_);
         }
     } catch (const std::exception& e) {
         SIMPLE_CHECK(false, e.what());
@@ -406,11 +373,6 @@ void DiskBackend::ensure_staging_buf_() {
         // Prevent concurrent fork() from marking O_DIRECT staging pages copy-on-write.
         system_check(madvise(mapping_base_, mapping_bytes_, MADV_DONTFORK) == 0,
                      "madvise MADV_DONTFORK staging");
-        const size_t bits = 8 * sizeof(unsigned long);
-        std::vector<unsigned long> mask(numa_node_ / bits + 1, 0);
-        mask[numa_node_ / bits] |= 1ul << (numa_node_ % bits);
-        system_check(syscall(SYS_mbind, aligned, chunk_bytes_, MPOL_BIND, mask.data(), mask.size() * bits, 0) == 0,
-                     "mbind MPOL_BIND before first touch");
 #ifdef MADV_NOHUGEPAGE
         // Avoid THP collapse migration PTEs across the staging range on 64 KB-page systems.
         if (madvise(aligned, chunk_bytes_, MADV_NOHUGEPAGE) != 0) {}
@@ -420,31 +382,6 @@ void DiskBackend::ensure_staging_buf_() {
         cudaError_t result = cudaHostRegister(aligned, chunk_bytes_, cudaHostRegisterPortable);
         require(result == cudaSuccess, std::string("cudaHostRegister: ") + cudaGetErrorString(result));
         staging_buf_ = aligned;
-
-        // SMMUv3/ATS cudaHostRegister leaves VmPin=0; fault in any -ENOENT page awaiting migration.
-        const size_t page_count = chunk_bytes_ / page_bytes_;
-        std::vector<void*> pages(page_count);
-        std::vector<int> status(page_count, -1);
-        for (size_t i = 0; i < page_count; ++i) {
-            pages[i] = static_cast<uint8_t*>(aligned) + i * page_bytes_;
-        }
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            system_check(syscall(SYS_move_pages, 0, page_count, pages.data(), nullptr, status.data(), 0) == 0,
-                         "move_pages query after cudaHostRegister");
-            bool saw_enoent = false;
-            for (size_t i = 0; i < page_count; ++i) {
-                if (status[i] == -ENOENT && attempt + 1 < 8) {
-                    (void)*static_cast<const volatile uint8_t*>(pages[i]);
-                    saw_enoent = true;
-                }
-            }
-            if (!saw_enoent) break;
-            sched_yield();
-        }
-        for (int node : status) {
-            require(node == numa_node_,
-                    "staging page outside requested NUMA node (observed " + std::to_string(node) + ")");
-        }
     } catch (...) {
         if (staging_buf_) cudaHostUnregister(staging_buf_);
         staging_buf_ = nullptr;
@@ -455,23 +392,14 @@ void DiskBackend::ensure_staging_buf_() {
     }
 }
 
-void DiskBackend::configure(
-    const std::string& dir,
-    int numa_node,
-    int cuda_device) {
+void DiskBackend::configure_(const std::string& dir) {
     require(!dir.empty(), "disk backup directory must be nonempty");
-    require(numa_node == kAutoNumaNode || (numa_node >= 0 && numa_node < 1048576), "invalid NUMA node");
-    int resolved_numa = numa_node == kAutoNumaNode ? detect_cuda_device_numa_node(cuda_device) : numa_node;
-    require(resolved_numa >= 0 && resolved_numa < 1048576, "invalid NUMA node");
     if (configured_) {
-        require(matches_configured_dir_(dir) && numa_node_ == resolved_numa,
-                "conflicting process-global placement");
+        require(matches_configured_dir_(dir), "conflicting process-global placement");
         return;
     }
     const size_t prev_chunk_bytes = chunk_bytes_;
     const size_t resolved_chunk_bytes = chunk_bytes_ ? chunk_bytes_ : compute_disk_chunk_bytes_from_env();
-    require(std::filesystem::exists("/sys/devices/system/node/node" + std::to_string(resolved_numa)),
-            "NUMA node does not exist");
     reject_tmpfs_before_mkdir(dir);
     std::filesystem::create_directories(dir);
     std::string normalized = std::filesystem::canonical(dir).string();
@@ -483,13 +411,11 @@ void DiskBackend::configure(
     require(fs.f_type != 0x01021994 && fs.f_type != 0x858458f6, "tmpfs/ramfs cannot back disk offload");
 
     std::string prev_dir = dir_;
-    const int prev_numa = numa_node_;
     const pid_t self_pid = ::getpid();
     int probe_fd = -1;
     try {
         dir_ = std::move(normalized);
         owner_pid_ = self_pid;
-        numa_node_ = resolved_numa;
         chunk_bytes_ = resolved_chunk_bytes;
 
         probe_fd = create_unlinked_temp_file(dir_, ".tms_probe_", O_DIRECT | O_CLOEXEC, "open O_DIRECT probe");
@@ -524,7 +450,6 @@ void DiskBackend::configure(
         mem_alignment_ = io_alignment_ = 0;
         owner_pid_ = 0;
         dir_ = std::move(prev_dir);
-        numa_node_ = prev_numa;
         chunk_bytes_ = prev_chunk_bytes;
         throw;
     }
@@ -599,8 +524,6 @@ std::string DiskBackend::info() const {
         << ",\"directory\":" << json_string(dir_)
         << ",\"staging_address\":" << (has_staging ? reinterpret_cast<uintptr_t>(staging_buf_) : 0)
         << ",\"staging_bytes\":" << (has_staging ? chunk_bytes_ : 0)
-        << ",\"requested_numa_node\":" << numa_node_
-        << ",\"observed_numa_nodes\":" << (has_staging ? "[" + std::to_string(numa_node_) + "]" : "[]")
         << ",\"page_bytes\":" << page_bytes_
         << ",\"memory_alignment\":" << mem_alignment_ << ",\"io_alignment\":" << io_alignment_
         << ",\"alignment_source\":\"STATX_DIOALIGN\""
@@ -613,9 +536,7 @@ std::string DiskBackend::info() const {
     return out.str();
 }
 #else
-void DiskBackend::require_configured(int cuda_device) {
-    (void)cuda_device;
-}
+void DiskBackend::require_configured() {}
 
 std::string DiskBackend::effective_dir_() const {
     return dir_.empty() ? std::string("/tmp") : dir_;
@@ -676,16 +597,6 @@ int DiskBackend::create_slot_file_(size_t size) {
     }
 }
 
-void DiskBackend::configure(
-    const std::string& dir,
-    int numa_node,
-    int cuda_device) {
-    require(!dir.empty(), "disk backup directory must be nonempty");
-    require(numa_node == kAutoNumaNode || (numa_node >= 0 && numa_node < 1048576), "invalid NUMA node");
-    (void)cuda_device;
-    require(false, "NUMA-bound direct disk backup requires Linux CUDA");
-}
-
 void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     try {
         ensure_staging_buf_();
@@ -743,8 +654,6 @@ std::string DiskBackend::info() const {
         << ",\"directory\":" << json_string(effective_dir_())
         << ",\"staging_address\":" << (has_staging ? reinterpret_cast<uintptr_t>(staging_buf_) : 0)
         << ",\"staging_bytes\":" << (has_staging ? chunk_bytes_ : 0)
-        << ",\"requested_numa_node\":-1"
-        << ",\"observed_numa_nodes\":[]"
         << ",\"page_bytes\":0"
         << ",\"memory_alignment\":0,\"io_alignment\":0"
         << ",\"alignment_source\":\"buffered\""

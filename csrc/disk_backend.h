@@ -19,23 +19,17 @@ struct DiskBackupSlot {
     bool populated = false;
 };
 
-// Synchronous O_DIRECT disk transfers through one NUMA-bound pinned staging buffer.
+// Synchronous O_DIRECT disk transfers through one pinned staging buffer.
 // All methods are serialized by the allocator metadata mutex.
 class TMS_HIDDEN DiskBackend {
 public:
-    static constexpr int kAutoNumaNode = -1;
-
     DiskBackend(std::string dir, size_t chunk_bytes);
     ~DiskBackend();
     DiskBackend(const DiskBackend&) = delete;
     DiskBackend& operator=(const DiskBackend&) = delete;
 
     void set_dir(const std::string& dir);
-    void configure(
-        const std::string& dir,
-        int numa_node = kAutoNumaNode,
-        int cuda_device = -1);
-    void require_configured(int cuda_device = -1);
+    void require_configured();
     std::string info() const;
     void offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot);
     void onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot);
@@ -50,6 +44,7 @@ private:
     bool owns_process_resources_() const noexcept;
     void ensure_staging_buf_();
 #if defined(USE_CUDA) && defined(__linux__)
+    void configure_(const std::string& dir);
     void check_fd_(int fd);
     void stream_(int fd, void* gpu_ptr, size_t size, bool to_disk);
 #else
@@ -68,7 +63,6 @@ private:
     size_t page_bytes_ = 0;
     size_t mem_alignment_ = 0;
     size_t io_alignment_ = 0;
-    int numa_node_ = -1;
     int last_fd_flags_ = 0;
     int last_fd_descriptor_flags_ = 0;
     bool configured_ = false;

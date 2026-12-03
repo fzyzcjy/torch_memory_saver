@@ -111,7 +111,7 @@ cudaError_t TorchMemorySaver::malloc(
 #endif
     if (enable_disk_backup) {
         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
-        disk_backend_.require_configured(static_cast<int>(device));
+        disk_backend_.require_configured();
     }
     const size_t allocation_size = CUDAUtils::cu_mem_get_allocation_size(raw_size, device);
     const uint64_t memory_margin_bytes = memory_margin_bytes_.load();

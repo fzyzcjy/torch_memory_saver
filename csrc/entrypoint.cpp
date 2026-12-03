@@ -185,15 +185,6 @@ bool tms_supports_first_pause_only() {
 #endif
 }
 
-// NULL means success; returned strings remain valid until the next call on this thread.
-const char* tms_configure_direct_disk_backup(const char* dir, int numa_node) {
-    static thread_local std::string error;
-    try {
-        if (!dir) throw std::invalid_argument("disk directory is null");
-        TorchMemorySaver::instance().configure_direct_disk_backup(dir, numa_node);
-        return nullptr;
-    } catch (const std::exception& e) { error = e.what(); return error.c_str(); }
-}
 const char* tms_get_disk_backup_info() {
     static thread_local std::string info;
     info = TorchMemorySaver::instance().get_disk_backup_info();

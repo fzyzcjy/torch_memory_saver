@@ -236,7 +236,7 @@ class TestGpuValidationCommand:
         assert marked_tests == {
             "test_cpu_backup_preload_backend_from_env",
             "test_disk_backup",
-            "test_disk_backup_auto_numa_and_multi_instance",
+            "test_disk_backup_multi_instance_and_first_pause",
             "test_disk_backup_env_and_set_dir_auto_configure",
         }
 
