@@ -355,13 +355,12 @@ class _TorchMemorySaverImpl:
             device,
         )
         with _suspend_cuda_expandable_segments():
-            mem_pool = (
+            with self._use_thread_mem_pool(
+                device,
                 self._device_module.MemPool(allocator=self._hook_util.get_allocator())
                 if first_pause_only
-                else self._mem_pools[key]
-            )
-            with self._use_thread_mem_pool(device, mem_pool):
-                mem_pool = None
+                else self._mem_pools[key],
+            ):
                 with self._with_region_config(
                     tag=tag,
                     enable_cpu_backup=enable_cpu_backup,
@@ -394,16 +393,11 @@ class _TorchMemorySaverImpl:
             outer[1] = None
         try:
             entry = [pool, _enter(pool), _enter]
-            pool = None
             stack.append(entry)
             try:
                 yield
             finally:
-                popped = stack.pop()
-                try:
-                    popped[1].__exit__(*sys.exc_info())
-                finally:
-                    popped.clear()
+                stack.pop()[1].__exit__(*sys.exc_info())
         finally:
             if outer is not None:
                 outer[1] = outer[2](outer[0])
