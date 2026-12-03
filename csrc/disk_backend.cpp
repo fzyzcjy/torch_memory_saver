@@ -21,6 +21,13 @@
 #include <sys/mman.h>
 #endif
 
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
+#ifndef RAMFS_MAGIC
+#define RAMFS_MAGIC 0x858458f6
+#endif
+
 namespace {
 #if defined(__linux__) && (defined(USE_CUDA) || defined(TMS_TEST_DIRECT_IO_HELPERS))
 #ifndef AT_EMPTY_PATH
@@ -148,47 +155,53 @@ void direct_io(int fd, void* buf, size_t n, size_t offset, size_t alignment,
 #endif
 
 #if !defined(USE_CUDA) || !defined(__linux__)
-#ifndef TMPFS_MAGIC
-#define TMPFS_MAGIC 0x01021994
-#endif
-#ifndef RAMFS_MAGIC
-#define RAMFS_MAGIC 0x858458f6
-#endif
-
 void pwrite_all(int fd, const void* buf, size_t n, off_t offset) {
     size_t done = 0;
     while (done < n) {
-        ssize_t w = pwrite(fd, static_cast<const uint8_t*>(buf) + done, n - done, offset + static_cast<off_t>(done));
+        ssize_t w = pwrite(fd, (const uint8_t*) buf + done, n - done, offset + (off_t) done);
         if (w < 0) {
             if (errno == EINTR) continue;
-            system_check(false, "pwrite to disk backup file");
+            SIMPLE_CHECK(false, (std::string("pwrite to disk backup file failed: ") + strerror(errno)).c_str());
         }
-        require(w > 0, "pwrite to disk backup file returned 0");
-        done += static_cast<size_t>(w);
+        SIMPLE_CHECK(w > 0, "pwrite to disk backup file returned 0");
+        done += (size_t) w;
     }
 }
 
 void pread_all(int fd, void* buf, size_t n, off_t offset) {
     size_t done = 0;
     while (done < n) {
-        ssize_t r = pread(fd, static_cast<uint8_t*>(buf) + done, n - done, offset + static_cast<off_t>(done));
+        ssize_t r = pread(fd, (uint8_t*) buf + done, n - done, offset + (off_t) done);
         if (r < 0) {
             if (errno == EINTR) continue;
-            system_check(false, "pread from disk backup file");
+            SIMPLE_CHECK(false, (std::string("pread from disk backup file failed: ") + strerror(errno)).c_str());
         }
-        require(r > 0, "pread from disk backup file returned 0 (unexpected EOF)");
-        done += static_cast<size_t>(r);
+        SIMPLE_CHECK(r > 0, "pread from disk backup file returned 0 (unexpected EOF)");
+        done += (size_t) r;
     }
 }
 
-void drop_page_cache(int fd, size_t size, bool sync) {
-    if (sync) {
-        (void)fsync(fd);
+void stream_chunked(int fd, void* gpu_ptr, size_t size, void* staging, size_t chunk, bool to_disk) {
+    size_t offset = 0;
+    while (offset < size) {
+        size_t n = std::min(chunk, size - offset);
+        if (to_disk) {
+            CUDA_ERROR_CHECK(cudaMemcpy(staging, (uint8_t*) gpu_ptr + offset, n, cudaMemcpyDeviceToHost));
+            pwrite_all(fd, staging, n, (off_t) offset);
+        } else {
+            pread_all(fd, staging, n, (off_t) offset);
+            CUDA_ERROR_CHECK(cudaMemcpy((uint8_t*) gpu_ptr + offset, staging, n, cudaMemcpyHostToDevice));
+        }
+        offset += n;
     }
+}
+
+// Drop this file's pages from the page cache (no effect on tmpfs).
+void drop_page_cache(int fd, size_t size) {
+    fsync(fd);
 #if defined(__linux__)
-    (void)posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_DONTNEED);
+    posix_fadvise(fd, 0, (off_t) size, POSIX_FADV_DONTNEED);
 #else
-    (void)fd;
     (void)size;
 #endif
 }
@@ -206,7 +219,7 @@ void reject_tmpfs_before_mkdir(const std::string& dir) {
     if (!ec && std::filesystem::exists(probe, ec)) {
         struct statfs fs{};
         if (statfs(probe.c_str(), &fs) == 0) {
-            require(fs.f_type != 0x01021994 && fs.f_type != 0x858458f6,
+            require(fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC,
                     "tmpfs/ramfs cannot back disk offload");
         }
     }
@@ -386,7 +399,7 @@ void DiskBackend::configure_(const std::string& dir) {
     require(S_ISDIR(path_st.st_mode), "disk backup directory must be a directory");
     struct statfs fs{};
     system_check(statfs(normalized.c_str(), &fs) == 0, "statfs");
-    require(fs.f_type != 0x01021994 && fs.f_type != 0x858458f6, "tmpfs/ramfs cannot back disk offload");
+    require(fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC, "tmpfs/ramfs cannot back disk offload");
 
     std::string prev_dir = dir_;
     const pid_t self_pid = ::getpid();
@@ -506,7 +519,7 @@ void DiskBackend::ensure_staging_buf_() {
     }
     if (staging_buf_ == nullptr) {
         CUDA_ERROR_CHECK(cudaMallocHost(&staging_buf_, chunk_bytes_));
-        require(staging_buf_ != nullptr, "failed to allocate pinned disk staging buffer");
+        SIMPLE_CHECK(staging_buf_ != nullptr, "failed to allocate pinned disk staging buffer");
     }
 }
 
@@ -531,71 +544,56 @@ int DiskBackend::create_slot_file_(size_t size) {
     std::error_code ec;
     std::filesystem::create_directories(base, ec);
 
-    int fd = create_unlinked_temp_file(base, ".tms_slot_", O_CLOEXEC, "create buffered disk backup file");
+    int fd = -1;
     try {
-        if (size > 0) {
-#if defined(__linux__)
-            int fret = ::posix_fallocate(fd, 0, static_cast<off_t>(size));
-            if (fret != 0) {
-                if (fret == EOPNOTSUPP || fret == ENOTSUP || fret == EINVAL) {
-                    system_check(::ftruncate(fd, static_cast<off_t>(size)) == 0, "ftruncate buffered slot");
-                } else {
-                    errno = fret;
-                    system_check(false, "posix_fallocate buffered slot");
-                }
-            }
-#else
-            system_check(::ftruncate(fd, static_cast<off_t>(size)) == 0, "ftruncate buffered slot");
-#endif
-        }
-        return fd;
-    } catch (...) {
-        (void)::close(fd);
-        throw;
+        fd = create_unlinked_temp_file(base, ".tms_slot_", O_CLOEXEC, "create buffered disk backup file");
+    } catch (const std::exception& e) {
+        SIMPLE_CHECK(false, e.what());
     }
+    if (size > 0) {
+#if defined(__linux__)
+        int fret = posix_fallocate(fd, 0, (off_t) size);
+        if (fret != 0) {
+            if (fret == EOPNOTSUPP || fret == ENOTSUP || fret == EINVAL) {
+                if (ftruncate(fd, (off_t) size) != 0) {
+                    int err = errno;
+                    (void)::close(fd);
+                    SIMPLE_CHECK(false, (std::string("ftruncate fallback failed: ") + strerror(err)).c_str());
+                }
+            } else {
+                (void)::close(fd);
+                SIMPLE_CHECK(false, (std::string("posix_fallocate failed: ") + strerror(fret)).c_str());
+            }
+        }
+#else
+        if (ftruncate(fd, (off_t) size) != 0) {
+            int err = errno;
+            (void)::close(fd);
+            SIMPLE_CHECK(false, (std::string("ftruncate failed: ") + strerror(err)).c_str());
+        }
+#endif
+    }
+    return fd;
 }
 
 void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
-    try {
-        ensure_staging_buf_();
-        require(!slot.populated && slot.fd < 0, "disk backup slot already populated");
-        require(size <= static_cast<size_t>(std::numeric_limits<off_t>::max()), "file size overflow");
-        int fd = create_slot_file_(size);
-        try {
-            for (size_t offset = 0; offset < size;) {
-                size_t n = std::min(chunk_bytes_, size - offset);
-                CUDA_ERROR_CHECK(cudaMemcpy(staging_buf_, static_cast<uint8_t*>(gpu_ptr) + offset, n, cudaMemcpyDeviceToHost));
-                pwrite_all(fd, staging_buf_, n, static_cast<off_t>(offset));
-                offset += n;
-            }
-            drop_page_cache(fd, size, /*sync=*/true);
-        } catch (...) {
-            (void)::close(fd);
-            throw;
-        }
-        slot.fd = fd;
-        slot.logical_bytes = size;
-        slot.padded_bytes = size;
-        slot.populated = true;
-    } catch (const std::exception& e) {
-        SIMPLE_CHECK(false, e.what());
-    }
+    ensure_staging_buf_();
+    SIMPLE_CHECK(!slot.populated && slot.fd < 0, "disk backup slot already populated");
+    SIMPLE_CHECK(size <= (size_t) std::numeric_limits<off_t>::max(), "file size overflow");
+    int fd = create_slot_file_(size);
+    stream_chunked(fd, gpu_ptr, size, staging_buf_, chunk_bytes_, /*to_disk=*/true);
+    drop_page_cache(fd, size);
+    slot.fd = fd;
+    slot.logical_bytes = size;
+    slot.padded_bytes = size;
+    slot.populated = true;
 }
 
 void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
-    try {
-        ensure_staging_buf_();
-        require(slot.populated && slot.fd >= 0 && slot.logical_bytes == size,
-                "missing/mismatched disk backup");
-        for (size_t offset = 0; offset < size;) {
-            size_t n = std::min(chunk_bytes_, size - offset);
-            pread_all(slot.fd, staging_buf_, n, static_cast<off_t>(offset));
-            CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
-            offset += n;
-        }
-        drop_page_cache(slot.fd, size, /*sync=*/false);
-    } catch (const std::exception& e) {
-        SIMPLE_CHECK(false, e.what());
-    }
+    ensure_staging_buf_();
+    SIMPLE_CHECK(slot.populated && slot.fd >= 0 && slot.logical_bytes == size,
+                 "missing/mismatched disk backup");
+    stream_chunked(slot.fd, gpu_ptr, size, staging_buf_, chunk_bytes_, /*to_disk=*/false);
+    drop_page_cache(slot.fd, size);
 }
 #endif
