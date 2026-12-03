@@ -139,7 +139,7 @@ torch_memory_saver.hook_mode = "torch"
 ```
 
 - `preload` and `torch` load separate native binaries with independent C++ state; use distinct `TorchMemorySaver()` instances when mixing both modes in one process.
-- Multiple `TorchMemorySaver()` instances configured with the **same** `hook_mode` share one process-wide C++ singleton and global `tag` namespace (`pause(tag)` / `pause()` acts across that `hook_mode` singleton), so independent components sharing a `hook_mode` should use distinct `tag` names and avoid parameterless `pause()`.
+- Multiple `TorchMemorySaver()` instances configured with the same `hook_mode` share one process-wide C++ singleton and global `tag` namespace (`pause(tag)` / `pause()` acts across that `hook_mode` singleton), so independent components sharing a `hook_mode` should use distinct `tag` names and avoid parameterless `pause()`.
 
 ### Example of RL with CUDA Graph
 
