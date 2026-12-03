@@ -185,10 +185,8 @@ bool tms_supports_first_pause_only() {
 #endif
 }
 
-const char* tms_get_disk_backup_info() {
-    static thread_local std::string info;
-    info = TorchMemorySaver::instance().get_disk_backup_info();
-    return info.c_str();
+bool tms_is_disk_backup_configured() {
+    return TorchMemorySaver::instance().is_disk_backup_configured();
 }
 
 void tms_set_disk_backup_dir(const char* dir) {

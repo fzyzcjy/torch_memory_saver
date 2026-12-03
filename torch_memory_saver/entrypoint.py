@@ -1,6 +1,5 @@
 import atexit
 import ctypes
-import json
 
 import numpy as np
 import logging
@@ -25,10 +24,6 @@ BackupPolicy = Literal["every_pause", "first_pause"]
 _EXPANDABLE_SEGMENTS_LOCK = threading.Lock()
 _expandable_guard_depth = 0
 _expandable_restore_needed = False
-
-
-def _read_disk_backup_info(cdll) -> dict:
-    return json.loads(cdll.tms_get_disk_backup_info().decode("utf-8", errors="replace"))
 
 
 def _torch_supports_detached_mempool_free() -> bool:
@@ -64,8 +59,7 @@ def _validate_region_args(
 
 
 def _require_disk_configured(cdll) -> None:
-    disk_info = _read_disk_backup_info(cdll)
-    if not disk_info.get("direct") and not (disk_info.get("directory") or ""):
+    if not cdll.tms_is_disk_backup_configured():
         raise RuntimeError(
             "configure disk backup first: call set_disk_backup_dir(path) "
             "or set TMS_DISK_BACKUP_DIR"
@@ -216,11 +210,6 @@ class TorchMemorySaver:
     def get_cpu_backup(self, x: torch.Tensor, zero_copy: bool = False):
         self._ensure_initialized()
         return self._impl.get_cpu_backup(x, zero_copy=zero_copy)
-
-    def _get_disk_backup_info(self) -> dict:
-        """Internal diagnostic helper returning native capability, placement, fd flags, and I/O counters."""
-        self._ensure_initialized()
-        return _read_disk_backup_info(self._impl._binary_wrapper.cdll)
 
     def set_disk_backup_dir(self, path: str) -> None:
         """Set the directory placement for disk backup."""
@@ -392,12 +381,19 @@ class _TorchMemorySaverImpl:
             outer[1].__exit__(None, None, None)
             outer[1] = None
         try:
+            # Drop local refs before the outer finally re-enters `outer`: PyTorch's
+            # MemPool::~MemPool() asserts captures_underway.empty().
             entry = [pool, _enter(pool), _enter]
+            pool = None
             stack.append(entry)
             try:
                 yield
             finally:
-                stack.pop()[1].__exit__(*sys.exc_info())
+                popped = stack.pop()
+                try:
+                    popped[1].__exit__(*sys.exc_info())
+                finally:
+                    popped.clear()
         finally:
             if outer is not None:
                 outer[1] = outer[2](outer[0])

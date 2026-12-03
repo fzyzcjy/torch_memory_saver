@@ -2,7 +2,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#if defined(USE_CUDA) && defined(__linux__)
 #include <sys/types.h>
+#endif
 
 #ifndef TMS_HIDDEN
 #if defined(__GNUC__) || defined(__clang__)
@@ -30,24 +32,28 @@ public:
 
     void set_dir(const std::string& dir);
     void require_configured();
-    std::string info() const;
+    bool is_configured() const;
     void offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot);
     void onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot);
     void release(DiskBackupSlot& slot);
-    void record_readonly_skip(size_t logical_bytes) {
-        readonly_skipped_write_bytes_ += logical_bytes;
-        ++readonly_skipped_pauses_;
-    }
 
 private:
+#if defined(USE_CUDA) && defined(__linux__)
     bool matches_configured_dir_(const std::string& dir) const noexcept;
     bool owns_process_resources_() const noexcept;
     void ensure_staging_buf_();
-#if defined(USE_CUDA) && defined(__linux__)
     void configure_(const std::string& dir);
     void check_fd_(int fd);
     void stream_(int fd, void* gpu_ptr, size_t size, bool to_disk);
+
+    pid_t owner_pid_ = 0;
+    void* mapping_base_ = nullptr;
+    size_t mapping_bytes_ = 0;
+    size_t mem_alignment_ = 0;
+    size_t io_alignment_ = 0;
+    bool configured_ = false;
 #else
+    void ensure_staging_buf_();
     std::string effective_dir_() const;
     void warn_once_if_not_real_disk_();
     int create_slot_file_(size_t size);
@@ -56,20 +62,7 @@ private:
 
     std::string dir_;
     size_t chunk_bytes_;
-    pid_t owner_pid_ = 0;
     void* staging_buf_ = nullptr;
-    void* mapping_base_ = nullptr;
-    size_t mapping_bytes_ = 0;
-    size_t page_bytes_ = 0;
-    size_t mem_alignment_ = 0;
-    size_t io_alignment_ = 0;
-    int last_fd_flags_ = 0;
-    int last_fd_descriptor_flags_ = 0;
-    bool configured_ = false;
-    uint64_t active_slots_ = 0, active_padded_bytes_ = 0;
-    uint64_t logical_write_bytes_ = 0, padded_write_bytes_ = 0;
-    uint64_t logical_read_bytes_ = 0, padded_read_bytes_ = 0;
-    uint64_t readonly_skipped_write_bytes_ = 0, readonly_skipped_pauses_ = 0;
 };
 
 TMS_HIDDEN std::string compute_disk_backup_dir_from_env();

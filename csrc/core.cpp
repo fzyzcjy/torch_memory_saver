@@ -287,7 +287,6 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
             if (metadata.first_pause_only && metadata.disk.populated) {
                 SIMPLE_CHECK(metadata.disk.fd >= 0 && metadata.disk.logical_bytes == metadata.raw_size,
                              "first_pause disk slot state mismatch on skip");
-                disk_backend_.record_readonly_skip(metadata.raw_size);
             } else {
                 ScopedCudaDevice dev_guard(metadata.device);
                 disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);

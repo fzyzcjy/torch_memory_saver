@@ -10,7 +10,6 @@
 #include <filesystem>
 #include <limits>
 #include <numeric>
-#include <sstream>
 #include <stdexcept>
 #include <fcntl.h>
 #include <unistd.h>
@@ -195,24 +194,6 @@ void drop_page_cache(int fd, size_t size, bool sync) {
 }
 #endif
 
-std::string json_string(const std::string& value) {
-    std::string out = "\"";
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (unsigned char c : value) {
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += static_cast<char>(c);
-        } else if (c < 0x20) {
-            out += "\\u00";
-            out += kHex[c >> 4];
-            out += kHex[c & 15];
-        } else {
-            out += static_cast<char>(c);
-        }
-    }
-    return out + '"';
-}
-
 #if defined(USE_CUDA) && defined(__linux__)
 void reject_tmpfs_before_mkdir(const std::string& dir) {
     std::error_code ec;
@@ -252,40 +233,23 @@ size_t compute_disk_chunk_bytes_from_env() {
 DiskBackend::DiskBackend(std::string dir, size_t chunk_bytes)
     : dir_(std::move(dir)), chunk_bytes_(chunk_bytes) {}
 
-bool DiskBackend::owns_process_resources_() const noexcept {
-    return owner_pid_ != 0 && ::getpid() == owner_pid_;
-}
-
-bool DiskBackend::matches_configured_dir_(const std::string& dir) const noexcept {
-    std::error_code ec;
-    std::filesystem::path normalized = std::filesystem::canonical(dir, ec);
-    return !ec && normalized.string() == dir_;
-}
-
 DiskBackend::~DiskBackend() {
 #if defined(USE_CUDA) && defined(__linux__)
     if (owns_process_resources_() && mapping_base_ != nullptr) {
         if (staging_buf_ != nullptr) cudaHostUnregister(staging_buf_);
         munmap(mapping_base_, mapping_bytes_);
     }
-#endif
     owner_pid_ = 0;
-    staging_buf_ = nullptr;
     mapping_base_ = nullptr;
     mapping_bytes_ = 0;
+#endif
+    staging_buf_ = nullptr;
 }
 
 void DiskBackend::release(DiskBackupSlot& slot) {
     if (slot.fd >= 0) {
         (void)::close(slot.fd);
         slot.fd = -1;
-    }
-    if (slot.populated) {
-        SIMPLE_CHECK(
-            active_slots_ > 0 && active_padded_bytes_ >= slot.padded_bytes,
-            "disk backup active counter underflow");
-        active_padded_bytes_ -= slot.padded_bytes;
-        --active_slots_;
     }
     slot.logical_bytes = 0;
     slot.padded_bytes = 0;
@@ -294,10 +258,12 @@ void DiskBackend::release(DiskBackupSlot& slot) {
 
 void DiskBackend::set_dir(const std::string& dir) {
     require(!dir.empty(), "disk backup directory must be nonempty");
+#if defined(USE_CUDA) && defined(__linux__)
     if (configured_) {
         require(matches_configured_dir_(dir), "placement is immutable after configuration");
         return;
     }
+#endif
     std::error_code ec;
     std::filesystem::path probe = std::filesystem::absolute(dir, ec);
     require(!ec, "disk backup directory must be a valid path");
@@ -318,6 +284,20 @@ void DiskBackend::set_dir(const std::string& dir) {
 }
 
 #if defined(USE_CUDA) && defined(__linux__)
+bool DiskBackend::owns_process_resources_() const noexcept {
+    return owner_pid_ != 0 && ::getpid() == owner_pid_;
+}
+
+bool DiskBackend::matches_configured_dir_(const std::string& dir) const noexcept {
+    std::error_code ec;
+    std::filesystem::path normalized = std::filesystem::canonical(dir, ec);
+    return !ec && normalized.string() == dir_;
+}
+
+bool DiskBackend::is_configured() const {
+    return configured_ || !dir_.empty();
+}
+
 void DiskBackend::require_configured() {
     try {
         if (!configured_) {
@@ -350,8 +330,6 @@ void DiskBackend::check_fd_(int fd) {
         mem_alignment_ = dio_mem_align;
         io_alignment_ = dio_offset_align;
     }
-    last_fd_flags_ = flags;
-    last_fd_descriptor_flags_ = descriptor_flags;
 }
 
 void DiskBackend::ensure_staging_buf_() {
@@ -359,13 +337,13 @@ void DiskBackend::ensure_staging_buf_() {
     if (mapping_base_ != nullptr && staging_buf_ != nullptr) return;
     long page = sysconf(_SC_PAGESIZE);
     require(page > 0, "cannot query page size");
-    page_bytes_ = static_cast<size_t>(page);
-    size_t alignment = std::lcm(page_bytes_, mem_alignment_);
+    const size_t page_bytes = static_cast<size_t>(page);
+    size_t alignment = std::lcm(page_bytes, mem_alignment_);
     require(chunk_bytes_ > 0 && chunk_bytes_ <= std::numeric_limits<size_t>::max() - alignment,
             "staging size overflow");
-    require(chunk_bytes_ % page_bytes_ == 0 && chunk_bytes_ % io_alignment_ == 0 &&
+    require(chunk_bytes_ % page_bytes == 0 && chunk_bytes_ % io_alignment_ == 0 &&
             chunk_bytes_ % mem_alignment_ == 0, "staging chunk must satisfy page and direct I/O alignments");
-    mapping_bytes_ = round_up(chunk_bytes_ + alignment, page_bytes_);
+    mapping_bytes_ = round_up(chunk_bytes_ + alignment, page_bytes);
     mapping_base_ = mmap(nullptr, mapping_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping_base_ == MAP_FAILED) { mapping_base_ = nullptr; system_check(false, "anonymous mmap staging"); }
     void* aligned = reinterpret_cast<void*>(round_up(reinterpret_cast<uintptr_t>(mapping_base_), alignment));
@@ -446,7 +424,6 @@ void DiskBackend::configure_(const std::string& dir) {
         }
         staging_buf_ = mapping_base_ = nullptr;
         mapping_bytes_ = 0;
-        page_bytes_ = 0;
         mem_alignment_ = io_alignment_ = 0;
         owner_pid_ = 0;
         dir_ = std::move(prev_dir);
@@ -463,11 +440,9 @@ void DiskBackend::stream_(int fd, void* gpu_ptr, size_t size, bool to_disk) {
             CUDA_ERROR_CHECK(cudaMemcpy(staging_buf_, static_cast<uint8_t*>(gpu_ptr) + offset, n, cudaMemcpyDeviceToHost));
             memset(static_cast<uint8_t*>(staging_buf_) + n, 0, padded - n);
             direct_io(fd, staging_buf_, padded, offset, io_alignment_, mem_alignment_, true);
-            logical_write_bytes_ += n; padded_write_bytes_ += padded;
         } else {
             direct_io(fd, staging_buf_, padded, offset, io_alignment_, mem_alignment_, false);
             CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
-            logical_read_bytes_ += n; padded_read_bytes_ += padded;
         }
         offset += n;
     }
@@ -492,8 +467,6 @@ void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
         }
 
         slot.fd = fd;
-        ++active_slots_;
-        active_padded_bytes_ += padded;
         slot.logical_bytes = size;
         slot.padded_bytes = padded;
         slot.populated = true;
@@ -516,26 +489,11 @@ void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
         SIMPLE_CHECK(false, e.what());
     }
 }
-
-std::string DiskBackend::info() const {
-    const bool has_staging = owns_process_resources_() && staging_buf_ != nullptr;
-    std::ostringstream out;
-    out << "{\"direct\":" << (configured_ ? "true" : "false")
-        << ",\"directory\":" << json_string(dir_)
-        << ",\"staging_address\":" << (has_staging ? reinterpret_cast<uintptr_t>(staging_buf_) : 0)
-        << ",\"staging_bytes\":" << (has_staging ? chunk_bytes_ : 0)
-        << ",\"page_bytes\":" << page_bytes_
-        << ",\"memory_alignment\":" << mem_alignment_ << ",\"io_alignment\":" << io_alignment_
-        << ",\"alignment_source\":\"STATX_DIOALIGN\""
-        << ",\"fd_flags\":" << last_fd_flags_ << ",\"fd_descriptor_flags\":" << last_fd_descriptor_flags_
-        << ",\"active_slots\":" << active_slots_ << ",\"active_padded_bytes\":" << active_padded_bytes_
-        << ",\"logical_write_bytes\":" << logical_write_bytes_ << ",\"padded_write_bytes\":" << padded_write_bytes_
-        << ",\"logical_read_bytes\":" << logical_read_bytes_ << ",\"padded_read_bytes\":" << padded_read_bytes_
-        << ",\"readonly_skipped_write_bytes\":" << readonly_skipped_write_bytes_
-        << ",\"readonly_skipped_pauses\":" << readonly_skipped_pauses_ << "}";
-    return out.str();
-}
 #else
+bool DiskBackend::is_configured() const {
+    return true;
+}
+
 void DiskBackend::require_configured() {}
 
 std::string DiskBackend::effective_dir_() const {
@@ -616,10 +574,6 @@ void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
             throw;
         }
         slot.fd = fd;
-        ++active_slots_;
-        active_padded_bytes_ += size;
-        logical_write_bytes_ += size;
-        padded_write_bytes_ += size;
         slot.logical_bytes = size;
         slot.padded_bytes = size;
         slot.populated = true;
@@ -640,29 +594,8 @@ void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
             offset += n;
         }
         drop_page_cache(slot.fd, size, /*sync=*/false);
-        logical_read_bytes_ += size;
-        padded_read_bytes_ += size;
     } catch (const std::exception& e) {
         SIMPLE_CHECK(false, e.what());
     }
-}
-
-std::string DiskBackend::info() const {
-    const bool has_staging = staging_buf_ != nullptr;
-    std::ostringstream out;
-    out << "{\"direct\":false"
-        << ",\"directory\":" << json_string(effective_dir_())
-        << ",\"staging_address\":" << (has_staging ? reinterpret_cast<uintptr_t>(staging_buf_) : 0)
-        << ",\"staging_bytes\":" << (has_staging ? chunk_bytes_ : 0)
-        << ",\"page_bytes\":0"
-        << ",\"memory_alignment\":0,\"io_alignment\":0"
-        << ",\"alignment_source\":\"buffered\""
-        << ",\"fd_flags\":0,\"fd_descriptor_flags\":0"
-        << ",\"active_slots\":" << active_slots_ << ",\"active_padded_bytes\":" << active_padded_bytes_
-        << ",\"logical_write_bytes\":" << logical_write_bytes_ << ",\"padded_write_bytes\":" << padded_write_bytes_
-        << ",\"logical_read_bytes\":" << logical_read_bytes_ << ",\"padded_read_bytes\":" << padded_read_bytes_
-        << ",\"readonly_skipped_write_bytes\":" << readonly_skipped_write_bytes_
-        << ",\"readonly_skipped_pauses\":" << readonly_skipped_pauses_ << "}";
-    return out.str();
 }
 #endif

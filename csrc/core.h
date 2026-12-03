@@ -92,9 +92,9 @@ public:
         return retain_cpu_backup_.load();
     }
     uint8_t* get_cpu_backup_pointer(const uint8_t* query_gpu_ptr, uint64_t query_size);
-    std::string get_disk_backup_info() {
+    bool is_disk_backup_configured() {
         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
-        return disk_backend_.info();
+        return disk_backend_.is_configured();
     }
     void set_disk_backup_dir(const std::string& dir) {
         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);

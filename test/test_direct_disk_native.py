@@ -105,7 +105,6 @@ int main(int, char** argv) {
     catch (const std::runtime_error&) { failed = true; }
     assert(failed);
 
-    assert(json_string("a\x01\"\\") == "\"a\\u0001\\\"\\\\\"");
     free(buffer);
     file.finish();
     return 0;
@@ -194,16 +193,10 @@ int main(int, char** argv) {
     std::string dir(argv[1]);
     DiskBackend backend(compute_disk_backup_dir_from_env(), 1024);
 
-    std::string init_info = backend.info();
-    assert(init_info.find("\"direct\":false") != std::string::npos);
-    assert(init_info.find("\"directory\":\"/tmp\"") != std::string::npos);
-    assert(init_info.find("\"alignment_source\":\"buffered\"") != std::string::npos);
-
+    assert(backend.is_configured());
     backend.set_dir(dir);
     backend.require_configured();
-    assert(backend.info().find("\"directory\":" + json_string(dir)) != std::string::npos);
-    assert(backend.info().find("\"requested_numa_node\"") == std::string::npos);
-    assert(backend.info().find("\"observed_numa_nodes\"") == std::string::npos);
+    assert(backend.is_configured());
 
     const size_t total = 2500;  // spans 3 chunks (1024 + 1024 + 452 tail)
     std::vector<uint8_t> gpu_buf(total);
@@ -211,10 +204,9 @@ int main(int, char** argv) {
 
     DiskBackupSlot slot;
     backend.offload(gpu_buf.data(), total, slot);
-    assert(slot.populated && slot.fd >= 0 && slot.logical_bytes == total);
+    assert(slot.populated && slot.fd >= 0 && slot.logical_bytes == total && slot.padded_bytes == total);
+    assert((fcntl(slot.fd, F_GETFD) & FD_CLOEXEC) != 0);
     assert(std::filesystem::is_empty(dir));
-    assert(backend.info().find("\"active_slots\":1") != std::string::npos);
-    assert(backend.info().find("\"process_directory\"") == std::string::npos);
 
     for (int cycle = 0; cycle < 2; ++cycle) {
         std::fill(gpu_buf.begin(), gpu_buf.end(), static_cast<uint8_t>(0xfe - cycle));
@@ -226,11 +218,9 @@ int main(int, char** argv) {
 
     int saved_fd = slot.fd;
     backend.release(slot);
-    assert(!slot.populated && slot.fd == -1);
+    assert(!slot.populated && slot.fd == -1 && slot.logical_bytes == 0 && slot.padded_bytes == 0);
     errno = 0;
     assert(fcntl(saved_fd, F_GETFD) == -1 && errno == EBADF);
-    assert(backend.info().find("\"active_slots\":0") != std::string::npos);
-    assert(backend.info().find("\"active_padded_bytes\":0") != std::string::npos);
     return 0;
 }
 ''', encoding="utf-8")
@@ -296,7 +286,7 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
     assert not hasattr(tms, "clear_disk_backup_dir")
     assert not hasattr(tms, "configure_direct_disk_backup")
     assert not hasattr(tms, "get_disk_backup_info")
-    assert callable(tms._get_disk_backup_info)
+    assert not hasattr(tms, "_get_disk_backup_info")
 
     dir_checks = tmp_path / "dir_checks"
     dir_checks.mkdir()
@@ -345,7 +335,7 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
         "tms_set_enable_disk_backup", "tms_get_enable_disk_backup",
         "tms_set_first_pause_only", "tms_get_first_pause_only", "tms_supports_first_pause_only",
         "tms_set_disk_backup_dir", "tms_set_disk_backup_dir_checked",
-        "tms_get_disk_backup_info",
+        "tms_is_disk_backup_configured",
         "tms_pause", "tms_resume", "tms_affected_devices",
         "set_memory_margin_bytes", "tms_set_retain_cpu_backup",
         "tms_get_retain_cpu_backup", "tms_get_cpu_backup_pointer",
