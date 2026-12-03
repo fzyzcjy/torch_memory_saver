@@ -121,7 +121,7 @@ with torch_memory_saver.region(tag="frozen", enable_disk_backup=True, backup_pol
 ```
 
 - `enable_cpu_backup` and `enable_disk_backup` are mutually exclusive, `cpu_backup_backend` requires `enable_cpu_backup=True`, and `backup_policy="first_pause"` requires `enable_cpu_backup=True` or `enable_disk_backup=True`.
-- `backup_policy="first_pause"` regions must exit before `pause()`, cannot nest with `region()`, `disable()`, or `cuda_graph()`, and require PyTorch `>= 2.8.0` in `hook_mode="torch"` (unsupported on XPU, MUSA, MLU, and ROCm `< 7.0`).
+- `backup_policy="first_pause"` regions must exit before `pause()`, allocate inside a dedicated `MemPool` per `region()` call (group frozen weights into a single `region()` block to avoid per-call pool fragmentation), and require PyTorch `>= 2.8.0` in `hook_mode="torch"` (unsupported on XPU, MUSA, MLU, and ROCm `< 7.0`).
 - `enable_disk_backup=True`: on Linux CUDA, strictly requires a non-`tmpfs`/`ramfs` filesystem supporting `STATX_DIOALIGN` (`O_DIRECT` offload; no buffered fallback on Linux CUDA). Configure a directory first via `set_disk_backup_dir(path)` or `TMS_DISK_BACKUP_DIR`; placement is process-wide immutable once configured. Spill files are created as anonymous unlinked file descriptors (`O_DIRECT | O_CLOEXEC` on Linux CUDA; `O_CLOEXEC` buffered on ROCm 7.0+, MUSA, and MLU), released on `resume()` for mutable allocations or `free()` for `backup_policy="first_pause"`, and automatically reclaimed by the kernel on any process exit (including crashes or `SIGKILL`) with no manual spill-directory cleanup needed. On ROCm 7.0+, MUSA, and MLU, it uses buffered `pread`/`pwrite` with a pinned staging buffer (defaulting to `/tmp`, configurable via `set_disk_backup_dir()` / `TMS_DISK_BACKUP_DIR`); unsupported on XPU and ROCm `< 7.0`.
 - On CUDA with PyTorch runtime allocator-settings support, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (or `PYTORCH_ALLOC_CONF`) is automatically suspended inside `region()` and `cuda_graph()` scopes and restored on exit, so allocations outside TMS scopes keep using expandable segments.
 
@@ -129,14 +129,17 @@ with torch_memory_saver.region(tag="frozen", enable_disk_backup=True, backup_pol
 
 There are two hook modes:
 
-* **preload**: Use `LD_PRELOAD` to hook CUDA's malloc and free API to change allocation behavior.
-* **torch**: Use torch's custom allocator API to change allocation behavior.
+* **preload**: Use `LD_PRELOAD` (set before process launch, or via `configure_subprocess()` for child processes) to hook `cudaMalloc` and `cudaFree`. Required if you use `torch_memory_saver.cuda_graph(...)`.
+* **torch**: Use PyTorch's `CUDAPluggableAllocator` at runtime (no `LD_PRELOAD` required), without pauseable `cuda_graph(...)` support.
 
-The mode can be chosen by:
+Choose the mode before first use (initializing the saver locks its `hook_mode`):
 
 ```python
 torch_memory_saver.hook_mode = "torch"
 ```
+
+- `preload` and `torch` load separate native binaries with independent C++ state; use distinct `TorchMemorySaver()` instances when mixing both modes in one process.
+- Multiple `TorchMemorySaver()` instances configured with the **same** `hook_mode` share one process-wide C++ singleton and global `tag` namespace (`pause(tag)` / `pause()` acts across that `hook_mode` singleton), so independent components sharing a `hook_mode` should use distinct `tag` names and avoid parameterless `pause()`.
 
 ### Example of RL with CUDA Graph
 

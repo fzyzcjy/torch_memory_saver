@@ -211,18 +211,6 @@ def run_backup_policy_first_pause(hook_mode: str):
                 pass
             else:
                 raise AssertionError("pause() succeeded inside an open first_pause region")
-        for bad_nested in (
-            lambda: torch_memory_saver.region(tag="rw_nested", enable_cpu_backup=True),
-            lambda: tms2.region(tag="rw_nested2", enable_cpu_backup=False),
-            lambda: torch_memory_saver.disable(),
-        ):
-            try:
-                with bad_nested():
-                    pass
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("nested scope succeeded inside an open first_pause region")
     empty_cache()
 
     backends = ["pinned"] if torch.version.hip else ["pinned", "mmap"]

@@ -174,13 +174,6 @@ def run_multi_instance_and_first_pause(hook_mode: str):
                     pass
                 else:
                     raise AssertionError("pause() succeeded inside an open first_pause region")
-        with torch_memory_saver.region(tag="mut_scope", enable_disk_backup=True):
-            try:
-                torch_memory_saver.pause("ro_open")
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("pause(first_pause) succeeded while another scope was active")
         del open_ro
         empty_cache()
 

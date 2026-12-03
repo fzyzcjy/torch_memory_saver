@@ -256,13 +256,13 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
 
     assert _validate_region_args(
         enable_cpu_backup=False, enable_disk_backup=False, backup_policy="every_pause"
-    ) is False
+    ) is None
     assert _validate_region_args(
         enable_cpu_backup=True, enable_disk_backup=False, backup_policy="first_pause"
-    ) is True
+    ) is None
     assert _validate_region_args(
         enable_cpu_backup=False, enable_disk_backup=True, backup_policy="first_pause"
-    ) is True
+    ) is None
 
     tms = TorchMemorySaver()
     for bad_kwarg in (
@@ -281,11 +281,17 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
         dict(backup_policy=True),
         dict(backup_policy="first_pause"),
         dict(enable_disk_backup=True, cpu_backup_backend="mmap"),
-        dict(tag="bad\x00tag"),
     ):
         with pytest.raises(ValueError):
             with tms.region(**bad_kwargs):
                 pass
+
+    with pytest.raises(ValueError, match="hook_mode"):
+        tms.hook_mode = "invalid"
+    tms.hook_mode = "torch"
+    tms.hook_mode = "torch"
+    with pytest.raises(RuntimeError, match="already set"):
+        tms.hook_mode = "preload"
 
     assert not hasattr(tms, "clear_disk_backup_dir")
     assert not hasattr(tms, "configure_direct_disk_backup")
@@ -299,8 +305,11 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
 
     tms_torch = TorchMemorySaver()
     tms_torch.hook_mode = "torch"
-    with pytest.raises(ValueError):
-        tms_torch.pause("bad\x00tag")
+    with pytest.raises(ValueError, match="NUL"):
+        tms_torch.set_disk_backup_dir("bad\x00path")
+    tms_torch._ensure_initialized()
+    with pytest.raises(RuntimeError, match="after initialization"):
+        tms_torch.hook_mode = "preload"
     dangling = dir_checks / "dangling"
     dangling.symlink_to(dir_checks / "missing_target")
     loop_a = dir_checks / "loop_a"
