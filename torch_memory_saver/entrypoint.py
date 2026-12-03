@@ -261,9 +261,6 @@ _THREAD_STATE = threading.local()
 
 class _TorchMemorySaverImpl:
     _first_pause_pools: dict[tuple[str, tuple], object] = {}
-    _thread_state = _THREAD_STATE
-    _is_xpu: bool = False
-    _is_musa: bool = False
 
     def __init__(self, hook_mode: HookMode = "preload"):
         self._is_xpu = is_xpu()
@@ -579,7 +576,7 @@ class _TorchMemorySaverImpl:
         MusaMemPool.use() temporarily replaces the process-global empty_cache."""
         from .musa_pool import MusaMemPool
 
-        if getattr(self._thread_state, "active_region_depth", 0) > 0:
+        if getattr(_THREAD_STATE, "active_region_depth", 0) > 0:
             raise RuntimeError(
                 "TorchMemorySaver.disable() cannot be used inside a region() on MUSA: "
                 "the two MemPool scopes cannot be nested"
