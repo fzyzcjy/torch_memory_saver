@@ -4,6 +4,7 @@ import ctypes
 import numpy as np
 import logging
 import os
+import re
 import sys
 import threading
 from collections import defaultdict
@@ -23,7 +24,7 @@ CpuBackupBackend = Literal["mmap", "pinned"]
 BackupPolicy = Literal["every_pause", "first_pause"]
 _EXPANDABLE_SEGMENTS_LOCK = threading.Lock()
 _expandable_guard_depth = 0
-_expandable_restore_needed = False
+_expandable_restore_conf: Optional[str] = None
 
 
 def _torch_supports_detached_mempool_free() -> bool:
@@ -630,9 +631,21 @@ def _get_cuda_expandable_setter():
     return setter if callable(setter) else None
 
 
+def _disable_expandable_in_conf(conf: str) -> str:
+    updated, count = re.subn(
+        r"(?<![A-Za-z0-9_])expandable_segments\s*:\s*[^,\]]+",
+        "expandable_segments:False",
+        conf,
+        flags=re.IGNORECASE,
+    )
+    if count:
+        return updated
+    return f"{conf},expandable_segments:False" if conf else "expandable_segments:False"
+
+
 @contextmanager
 def _suspend_cuda_expandable_segments():
-    global _expandable_guard_depth, _expandable_restore_needed
+    global _expandable_guard_depth, _expandable_restore_conf
 
     setter = _get_cuda_expandable_setter()
     if setter is None:
@@ -641,7 +654,8 @@ def _suspend_cuda_expandable_segments():
 
     with _EXPANDABLE_SEGMENTS_LOCK:
         if _expandable_guard_depth == 0:
-            val = torch.cuda.memory._snapshot().get("allocator_settings", {}).get("expandable_segments")
+            settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
+            val = settings.get("expandable_segments")
             enabled = bool(val) if isinstance(val, bool) else None
             if enabled is None and any(
                 "expandable_segments:True" in os.environ.get(k, "")
@@ -650,9 +664,13 @@ def _suspend_cuda_expandable_segments():
                 raise RuntimeError(
                     "TorchMemorySaver is disabled for the current process because expandable_segments is not supported yet."
                 )
-            _expandable_restore_needed = bool(enabled)
-            if _expandable_restore_needed:
-                setter("expandable_segments:False")
+            if enabled:
+                raw_conf = settings.get("PYTORCH_CUDA_ALLOC_CONF")
+                orig_conf = raw_conf.strip() if isinstance(raw_conf, str) else ""
+                setter(_disable_expandable_in_conf(orig_conf))
+                _expandable_restore_conf = orig_conf or "expandable_segments:True"
+            else:
+                _expandable_restore_conf = None
         _expandable_guard_depth += 1
 
     try:
@@ -660,9 +678,10 @@ def _suspend_cuda_expandable_segments():
     finally:
         with _EXPANDABLE_SEGMENTS_LOCK:
             _expandable_guard_depth -= 1
-            if _expandable_guard_depth == 0 and _expandable_restore_needed:
-                _expandable_restore_needed = False
-                setter("expandable_segments:True")
+            if _expandable_guard_depth == 0 and _expandable_restore_conf is not None:
+                restore_conf = _expandable_restore_conf
+                _expandable_restore_conf = None
+                setter(restore_conf)
 
 
 def _sanity_checks():

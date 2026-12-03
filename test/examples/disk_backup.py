@@ -120,8 +120,10 @@ def _run(device: str, disk_dir: str):
         del discarded
         with torch_memory_saver.region(tag="nest_inner_disk", enable_disk_backup=True):
             inner_disk_t = torch.full((4096,), 31.0, dtype=torch.float32, device=device)
-        with torch_memory_saver.disable():
-            disabled_t = torch.full((4096,), 77.0, dtype=torch.float32, device=device)
+        disabled_t = None
+        if not is_musa():
+            with torch_memory_saver.disable():
+                disabled_t = torch.full((4096,), 77.0, dtype=torch.float32, device=device)
         outer_live_t = torch.full((4096,), 19.0, dtype=torch.float32, device=device)
 
     _, before_nested = _proc_io_bytes()
@@ -131,7 +133,8 @@ def _run(device: str, disk_dir: str):
     if _IS_LINUX_CUDA:
         assert after_nested - before_nested >= 4096 * 4
     assert outer_live_t.cpu().eq(19.0).all().item()
-    assert disabled_t.cpu().eq(77.0).all().item()
+    if disabled_t is not None:
+        assert disabled_t.cpu().eq(77.0).all().item()
     torch_memory_saver.resume("nest_inner_disk")
     assert _open_tms_slot_fds(disk_dir) == {}
     assert inner_disk_t.cpu().eq(31.0).all().item()

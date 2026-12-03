@@ -288,16 +288,19 @@ def test_nested_region():
         _test_core(nested_region.run, hook_mode="preload")
 
 
+_EXPANDABLE_ALLOC_CONF = "max_split_size_mb:64,garbage_collection_threshold:0.7,roundup_power2_divisions:[2:4,4:8],expandable_segments:True"
+
+
 @_linux_cuda_only
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_expandable_segments(hook_mode):
-    with change_env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"):
+    with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
         _test_core(expandable_segments.run, hook_mode=hook_mode)
 
 
 @_linux_cuda_only
 def test_expandable_segments_cuda_graph():
-    with change_env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"):
+    with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
         _test_core(expandable_segments.run_cuda_graph, hook_mode="preload")
 
 
