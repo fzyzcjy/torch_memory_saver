@@ -1,6 +1,5 @@
 import ctypes
 import logging
-import os
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -8,7 +7,6 @@ logger = logging.getLogger(__name__)
 
 class BinaryWrapper:
     def __init__(self, path_binary: str):
-        self._resolved_binary_path = os.path.realpath(path_binary)
         try:
             self.cdll = ctypes.CDLL(path_binary)
         except OSError as e:
@@ -27,7 +25,7 @@ class BinaryWrapper:
         enable_disk_backup: bool = False,
         first_pause_only: bool = False,
     ):
-        self.cdll.tms_set_current_tag(tag.encode("utf-8", errors="strict"))
+        self.cdll.tms_set_current_tag(tag.encode("utf-8"))
         self.cdll.tms_set_interesting_region(interesting_region)
         self.cdll.tms_set_enable_cpu_backup(enable_cpu_backup)
         if cpu_backup_backend is not None:

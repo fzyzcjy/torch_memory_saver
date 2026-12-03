@@ -28,6 +28,8 @@ def test_native_direct_io(tmp_path):
     source.write_text(r'''
 #include "csrc/disk_backend.cpp"
 #include <cassert>
+#include <cstdio>
+#include <sys/wait.h>
 
 static int write_fault = 0, read_fault = 0;
 static size_t short_alignment = 0;
@@ -36,7 +38,7 @@ struct TestFile {
     int fd;
     explicit TestFile(int value) : fd(value) {}
     ~TestFile() { if (fd >= 0) close(fd); }
-    void finish() { int value = fd; fd = -1; system_check(close(value) == 0, "close"); }
+    void finish() { int value = fd; fd = -1; assert(close(value) == 0); }
 };
 
 extern "C" ssize_t __real_pwrite(int, const void*, size_t, off_t);
@@ -57,7 +59,7 @@ int main(int, char** argv) {
     char name[4096];
     snprintf(name, sizeof(name), "%s/native_XXXXXX", argv[1]);
     TestFile file(mkostemp(name, O_DIRECT | O_CLOEXEC));
-    system_check(file.fd >= 0, "create direct fixture");
+    assert(file.fd >= 0);
     assert(unlink(name) == 0);
     assert(!std::filesystem::exists(name));
     assert(fcntl(file.fd, F_GETFL) & O_DIRECT);
@@ -90,16 +92,21 @@ int main(int, char** argv) {
     assert(write_fault == 0 && read_fault == 0);
     for (size_t i = 0; i < 4 * align; ++i) assert(static_cast<unsigned char*>(buffer)[i] == 0x73);
 
-    bool failed = false;
+    auto expect_failure = [&](auto fn) {
+        std::fflush(nullptr);
+        pid_t pid = ::fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            fn();
+            ::_exit(0);
+        }
+        int status = 0;
+        assert(::waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+    };
     assert(ftruncate(file.fd, 0) == 0);
-    try { direct_io(file.fd, buffer, align, 0, align, false); }
-    catch (const std::runtime_error&) { failed = true; }
-    assert(failed);
-
-    failed = false;
-    try { direct_io(file.fd, static_cast<char*>(buffer) + 1, align, 0, align, true); }
-    catch (const std::runtime_error&) { failed = true; }
-    assert(failed);
+    expect_failure([&]() { direct_io(file.fd, buffer, align, 0, align, false); });
+    expect_failure([&]() { direct_io(file.fd, static_cast<char*>(buffer) + 1, align, 0, align, true); });
 
     free(buffer);
     file.finish();

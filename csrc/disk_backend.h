@@ -43,12 +43,9 @@ private:
     bool owns_process_resources_() const noexcept;
     void ensure_staging_buf_();
     void configure_(const std::string& dir);
-    void check_fd_(int fd);
     void stream_(int fd, void* gpu_ptr, size_t size, bool to_disk);
 
     pid_t owner_pid_ = 0;
-    void* mapping_base_ = nullptr;
-    size_t mapping_bytes_ = 0;
     size_t io_alignment_ = 0;
     bool configured_ = false;
 #else

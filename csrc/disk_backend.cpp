@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -12,7 +11,6 @@
 #include <stdexcept>
 #include <fcntl.h>
 #include <unistd.h>
-#include <sys/stat.h>
 #if defined(__linux__)
 #include <sys/vfs.h>
 #endif
@@ -28,52 +26,6 @@
 #endif
 
 namespace {
-void require(bool ok, const std::string& message) {
-    if (!ok) throw std::runtime_error("direct disk backup: " + message);
-}
-
-void system_check(bool ok, const char* operation) {
-    if (!ok) throw std::runtime_error(std::string("direct disk backup: ") + operation + ": " + strerror(errno));
-}
-
-int create_unlinked_temp_file(const std::string& dir, const char* prefix, int open_flags,
-                              const char* op_name) {
-    std::string tmpl = dir + "/" + prefix + "XXXXXX";
-    int fd = ::mkostemp(tmpl.data(), open_flags);
-    system_check(fd >= 0, op_name);
-    if (::unlink(tmpl.c_str()) != 0) {
-        int saved_errno = errno;
-        (void)::close(fd);
-        errno = saved_errno;
-        system_check(false, "unlink anonymous disk backup file");
-    }
-    return fd;
-}
-
-#if (defined(USE_CUDA) && defined(__linux__)) || defined(TMS_TEST_DIRECT_IO_HELPERS)
-size_t round_up(size_t n, size_t a) {
-    require(a && n <= std::numeric_limits<size_t>::max() - (a - 1), "size/alignment overflow");
-    return (n + a - 1) / a * a;
-}
-
-void direct_io(int fd, void* buf, size_t n, size_t offset, size_t alignment, bool write) {
-    require(alignment && n % alignment == 0 && offset % alignment == 0 &&
-            reinterpret_cast<uintptr_t>(buf) % alignment == 0,
-            "unaligned direct I/O request; refusing buffered fallback");
-    size_t done = 0;
-    while (done < n) {
-        ssize_t result = write
-            ? pwrite(fd, static_cast<uint8_t*>(buf) + done, n - done, offset + done)
-            : pread(fd, static_cast<uint8_t*>(buf) + done, n - done, offset + done);
-        if (result < 0 && errno == EINTR) continue;
-        system_check(result >= 0, write ? "O_DIRECT pwrite" : "O_DIRECT pread");
-        require(result > 0, write ? "zero-length write" : "unexpected EOF");
-        done += static_cast<size_t>(result);
-        require(done == n || done % alignment == 0,
-                "unaligned short direct I/O; refusing buffered fallback");
-    }
-}
-#endif
 
 #if !defined(USE_CUDA) || !defined(__linux__)
 void pwrite_all(int fd, const void* buf, size_t n, off_t offset) {
@@ -128,24 +80,48 @@ void drop_page_cache(int fd, size_t size) {
 }
 #endif
 
-#if defined(USE_CUDA) && defined(__linux__)
-void reject_tmpfs_before_mkdir(const std::string& dir) {
-    std::error_code ec;
-    std::filesystem::path probe = std::filesystem::absolute(dir, ec);
-    while (!ec && !probe.empty() && !std::filesystem::exists(probe, ec)) {
-        std::filesystem::path parent = probe.parent_path();
-        if (parent == probe) break;
-        probe = std::move(parent);
-    }
-    if (!ec && std::filesystem::exists(probe, ec)) {
-        struct statfs fs{};
-        if (statfs(probe.c_str(), &fs) == 0) {
-            require(fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC,
-                    "tmpfs/ramfs cannot back disk offload");
-        }
+int create_unlinked_temp_file(const std::string& dir, const char* prefix, int open_flags,
+                              const char* op_name) {
+    std::string tmpl = dir + "/" + prefix + "XXXXXX";
+    int fd = ::mkostemp(tmpl.data(), open_flags);
+    SIMPLE_CHECK(fd >= 0,
+                 (std::string("direct disk backup: ") + op_name + ": " + strerror(errno)).c_str());
+    SIMPLE_CHECK(::unlink(tmpl.c_str()) == 0,
+                 (std::string("direct disk backup: unlink anonymous disk backup file: ") +
+                  strerror(errno)).c_str());
+    return fd;
+}
+
+#if (defined(USE_CUDA) && defined(__linux__)) || defined(TMS_TEST_DIRECT_IO_HELPERS)
+size_t round_up(size_t n, size_t a) {
+    SIMPLE_CHECK(a && n <= std::numeric_limits<size_t>::max() - (a - 1),
+                 "direct disk backup: size/alignment overflow");
+    return (n + a - 1) / a * a;
+}
+
+void direct_io(int fd, void* buf, size_t n, size_t offset, size_t alignment, bool write) {
+    SIMPLE_CHECK(alignment && n % alignment == 0 && offset % alignment == 0 &&
+                 reinterpret_cast<uintptr_t>(buf) % alignment == 0,
+                 "direct disk backup: unaligned direct I/O request; refusing buffered fallback");
+    size_t done = 0;
+    while (done < n) {
+        ssize_t result = write
+            ? pwrite(fd, static_cast<uint8_t*>(buf) + done, n - done, offset + done)
+            : pread(fd, static_cast<uint8_t*>(buf) + done, n - done, offset + done);
+        if (result < 0 && errno == EINTR) continue;
+        SIMPLE_CHECK(result >= 0,
+                     (std::string(write ? "direct disk backup: O_DIRECT pwrite: "
+                                        : "direct disk backup: O_DIRECT pread: ") + strerror(errno)).c_str());
+        SIMPLE_CHECK(result > 0,
+                     (write ? "direct disk backup: zero-length write"
+                            : "direct disk backup: unexpected EOF"));
+        done += static_cast<size_t>(result);
+        SIMPLE_CHECK(done == n || done % alignment == 0,
+                     "direct disk backup: unaligned short direct I/O; refusing buffered fallback");
     }
 }
 #endif
+
 }  // namespace
 
 std::string compute_disk_backup_dir_from_env() {
@@ -154,14 +130,10 @@ std::string compute_disk_backup_dir_from_env() {
 }
 
 size_t compute_disk_chunk_bytes_from_env() {
-    const char* value = std::getenv("TMS_DISK_BACKUP_CHUNK_MB");
-    if (!value) return 256ull * 1024 * 1024;
-    char* end = nullptr;
-    errno = 0;
-    unsigned long long mb = std::strtoull(value, &end, 10);
-    require(errno == 0 && end != value && *end == '\0' && value[0] != '-' && mb > 0 &&
-            mb <= std::numeric_limits<size_t>::max() / (1024 * 1024), "invalid TMS_DISK_BACKUP_CHUNK_MB");
-    return mb * 1024 * 1024;
+    const char* chunk_mb = std::getenv("TMS_DISK_BACKUP_CHUNK_MB");
+    size_t mb = (chunk_mb != nullptr) ? std::strtoull(chunk_mb, nullptr, 10) : 256;
+    if (mb == 0) mb = 256;
+    return mb * 1024ull * 1024ull;
 }
 
 DiskBackend::DiskBackend(std::string dir, size_t chunk_bytes)
@@ -169,246 +141,34 @@ DiskBackend::DiskBackend(std::string dir, size_t chunk_bytes)
 
 DiskBackend::~DiskBackend() {
 #if defined(USE_CUDA) && defined(__linux__)
-    if (owns_process_resources_() && mapping_base_ != nullptr) {
-        if (staging_buf_ != nullptr) cudaHostUnregister(staging_buf_);
-        munmap(mapping_base_, mapping_bytes_);
+    if (owns_process_resources_() && staging_buf_ != nullptr) {
+        cudaHostUnregister(staging_buf_);
+        munmap(staging_buf_, chunk_bytes_);
     }
     owner_pid_ = 0;
-    mapping_base_ = nullptr;
-    mapping_bytes_ = 0;
 #endif
     staging_buf_ = nullptr;
 }
 
-void DiskBackend::release(DiskBackupSlot& slot) {
-    if (slot.fd >= 0) {
-        (void)::close(slot.fd);
-        slot.fd = -1;
-    }
-    slot.logical_bytes = 0;
-    slot.padded_bytes = 0;
-    slot.populated = false;
-}
-
 void DiskBackend::set_dir(const std::string& dir) {
-    require(!dir.empty(), "disk backup directory must be nonempty");
+    if (dir.empty()) {
+        throw std::runtime_error("direct disk backup: disk backup directory must be nonempty");
+    }
 #if defined(USE_CUDA) && defined(__linux__)
     if (configured_) {
-        require(matches_configured_dir_(dir), "placement is immutable after configuration");
+        if (!matches_configured_dir_(dir)) {
+            throw std::runtime_error("direct disk backup: placement is immutable after configuration");
+        }
         return;
     }
 #endif
-    std::error_code ec;
-    std::filesystem::path probe = std::filesystem::absolute(dir, ec);
-    require(!ec, "disk backup directory must be a valid path");
-    std::filesystem::file_status st = std::filesystem::symlink_status(probe, ec);
-    while (ec == std::errc::no_such_file_or_directory) {
-        std::filesystem::path parent = probe.parent_path();
-        if (parent.empty() || parent == probe) break;
-        probe = std::move(parent);
-        ec.clear();
-        st = std::filesystem::symlink_status(probe, ec);
-    }
-    require(!ec && std::filesystem::exists(st) && std::filesystem::is_directory(probe, ec) && !ec,
-            "disk backup directory must be a directory");
     dir_ = dir;
 #if !defined(USE_CUDA) || !defined(__linux__)
     checked_fs_ = false;
 #endif
 }
 
-#if defined(USE_CUDA) && defined(__linux__)
-bool DiskBackend::owns_process_resources_() const noexcept {
-    return owner_pid_ != 0 && ::getpid() == owner_pid_;
-}
-
-bool DiskBackend::matches_configured_dir_(const std::string& dir) const noexcept {
-    std::error_code ec;
-    std::filesystem::path normalized = std::filesystem::canonical(dir, ec);
-    return !ec && normalized.string() == dir_;
-}
-
-bool DiskBackend::is_configured() const {
-    return configured_ || !dir_.empty();
-}
-
-void DiskBackend::require_configured() {
-    try {
-        if (!configured_) {
-            require(!dir_.empty(),
-                    "configure disk backup first: call set_disk_backup_dir(path) or set TMS_DISK_BACKUP_DIR");
-            configure_(dir_);
-        }
-    } catch (const std::exception& e) {
-        SIMPLE_CHECK(false, e.what());
-    }
-}
-
-void DiskBackend::check_fd_(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    int descriptor_flags = fcntl(fd, F_GETFD);
-    system_check(flags >= 0 && descriptor_flags >= 0, "fcntl");
-    require((flags & O_DIRECT) && (descriptor_flags & FD_CLOEXEC), "O_DIRECT/FD_CLOEXEC missing");
-}
-
-void DiskBackend::ensure_staging_buf_() {
-    require(owns_process_resources_(), "inherited pre-fork disk backend cannot allocate staging buffer in child");
-    if (mapping_base_ != nullptr && staging_buf_ != nullptr) return;
-    long page = sysconf(_SC_PAGESIZE);
-    require(page > 0, "cannot query page size");
-    const size_t page_bytes = static_cast<size_t>(page);
-    const size_t alignment = std::max<size_t>(page_bytes, 4096);
-    require(chunk_bytes_ > 0 && chunk_bytes_ <= std::numeric_limits<size_t>::max() - alignment,
-            "staging size overflow");
-    require(chunk_bytes_ % alignment == 0, "staging chunk must satisfy page and direct I/O alignments");
-    io_alignment_ = alignment;
-    mapping_bytes_ = round_up(chunk_bytes_ + alignment, page_bytes);
-    mapping_base_ = mmap(nullptr, mapping_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapping_base_ == MAP_FAILED) { mapping_base_ = nullptr; system_check(false, "anonymous mmap staging"); }
-    void* aligned = reinterpret_cast<void*>(round_up(reinterpret_cast<uintptr_t>(mapping_base_), alignment));
-    try {
-        // Prevent concurrent fork() from marking O_DIRECT staging pages copy-on-write.
-        system_check(madvise(mapping_base_, mapping_bytes_, MADV_DONTFORK) == 0,
-                     "madvise MADV_DONTFORK staging");
-#ifdef MADV_NOHUGEPAGE
-        // Avoid THP collapse migration PTEs across the staging range on 64 KB-page systems.
-        if (madvise(aligned, chunk_bytes_, MADV_NOHUGEPAGE) != 0) {}
-#endif
-        memset(aligned, 0, chunk_bytes_);
-        if (mlock(aligned, chunk_bytes_) != 0) {}
-        cudaError_t result = cudaHostRegister(aligned, chunk_bytes_, cudaHostRegisterPortable);
-        require(result == cudaSuccess, std::string("cudaHostRegister: ") + cudaGetErrorString(result));
-        staging_buf_ = aligned;
-    } catch (...) {
-        if (staging_buf_) cudaHostUnregister(staging_buf_);
-        staging_buf_ = nullptr;
-        munmap(mapping_base_, mapping_bytes_);
-        mapping_base_ = nullptr;
-        mapping_bytes_ = 0;
-        throw;
-    }
-}
-
-void DiskBackend::configure_(const std::string& dir) {
-    require(!dir.empty(), "disk backup directory must be nonempty");
-    if (configured_) {
-        require(matches_configured_dir_(dir), "conflicting process-global placement");
-        return;
-    }
-    const size_t prev_chunk_bytes = chunk_bytes_;
-    const size_t resolved_chunk_bytes = chunk_bytes_ ? chunk_bytes_ : compute_disk_chunk_bytes_from_env();
-    reject_tmpfs_before_mkdir(dir);
-    std::filesystem::create_directories(dir);
-    std::string normalized = std::filesystem::canonical(dir).string();
-    struct stat path_st{};
-    system_check(::lstat(normalized.c_str(), &path_st) == 0, "stat disk backup directory");
-    require(S_ISDIR(path_st.st_mode), "disk backup directory must be a directory");
-    struct statfs fs{};
-    system_check(statfs(normalized.c_str(), &fs) == 0, "statfs");
-    require(fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC, "tmpfs/ramfs cannot back disk offload");
-
-    std::string prev_dir = dir_;
-    const pid_t self_pid = ::getpid();
-    int probe_fd = -1;
-    try {
-        dir_ = std::move(normalized);
-        owner_pid_ = self_pid;
-        chunk_bytes_ = resolved_chunk_bytes;
-
-        probe_fd = create_unlinked_temp_file(dir_, ".tms_probe_", O_DIRECT | O_CLOEXEC, "open O_DIRECT probe");
-        check_fd_(probe_fd);
-        ensure_staging_buf_();
-
-        // Probe both directions through the actual registered staging buffer.
-        size_t n = io_alignment_;
-        require(n <= chunk_bytes_, "alignment exceeds staging size");
-        memset(staging_buf_, 0xa5, n);
-        direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, true);
-        memset(staging_buf_, 0, n);
-        direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, false);
-        for (size_t i = 0; i < n; ++i) {
-            require(static_cast<uint8_t*>(staging_buf_)[i] == 0xa5, "direct probe data mismatch");
-        }
-        int close_rc = ::close(probe_fd);
-        probe_fd = -1;
-        system_check(close_rc == 0, "close direct probe");
-        configured_ = true;
-    } catch (...) {
-        if (probe_fd >= 0) {
-            (void)::close(probe_fd);
-        }
-        if (mapping_base_ != nullptr) {
-            if (staging_buf_ != nullptr) cudaHostUnregister(staging_buf_);
-            munmap(mapping_base_, mapping_bytes_);
-        }
-        staging_buf_ = mapping_base_ = nullptr;
-        mapping_bytes_ = 0;
-        io_alignment_ = 0;
-        owner_pid_ = 0;
-        dir_ = std::move(prev_dir);
-        chunk_bytes_ = prev_chunk_bytes;
-        throw;
-    }
-}
-
-void DiskBackend::stream_(int fd, void* gpu_ptr, size_t size, bool to_disk) {
-    for (size_t offset = 0; offset < size;) {
-        size_t n = std::min(chunk_bytes_, size - offset);
-        size_t padded = round_up(n, io_alignment_);
-        if (to_disk) {
-            CUDA_ERROR_CHECK(cudaMemcpy(staging_buf_, static_cast<uint8_t*>(gpu_ptr) + offset, n, cudaMemcpyDeviceToHost));
-            memset(static_cast<uint8_t*>(staging_buf_) + n, 0, padded - n);
-            direct_io(fd, staging_buf_, padded, offset, io_alignment_, true);
-        } else {
-            direct_io(fd, staging_buf_, padded, offset, io_alignment_, false);
-            CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
-        }
-        offset += n;
-    }
-}
-
-void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
-    try {
-        require(configured_, "direct disk backend is not configured");
-        require(owns_process_resources_(), "inherited pre-fork disk backend cannot be used in child process");
-        require(!slot.populated && slot.fd < 0, "disk backup slot already populated");
-        size_t padded = round_up(size, io_alignment_);
-        require(padded <= static_cast<size_t>(std::numeric_limits<off_t>::max()), "file size overflow");
-
-        int fd = create_unlinked_temp_file(dir_, ".tms_slot_", O_DIRECT | O_CLOEXEC, "open O_DIRECT slot");
-        try {
-            check_fd_(fd);
-            system_check(::ftruncate(fd, static_cast<off_t>(padded)) == 0, "ftruncate padded file");
-            stream_(fd, gpu_ptr, size, true);
-        } catch (...) {
-            (void)::close(fd);
-            throw;
-        }
-
-        slot.fd = fd;
-        slot.logical_bytes = size;
-        slot.padded_bytes = padded;
-        slot.populated = true;
-    } catch (const std::exception& e) {
-        SIMPLE_CHECK(false, e.what());
-    }
-}
-
-void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
-    try {
-        require(configured_ && owns_process_resources_() && slot.populated &&
-                    slot.fd >= 0 && slot.logical_bytes == size,
-                "missing/mismatched disk backup");
-        struct stat st{};
-        system_check(::fstat(slot.fd, &st) == 0, "fstat backup");
-        require(st.st_size >= 0 && static_cast<size_t>(st.st_size) == slot.padded_bytes,
-                "backup padded length mismatch");
-        stream_(slot.fd, gpu_ptr, size, false);
-    } catch (const std::exception& e) {
-        SIMPLE_CHECK(false, e.what());
-    }
-}
-#else
+#if !defined(USE_CUDA) || !defined(__linux__)
 bool DiskBackend::is_configured() const {
     return true;
 }
@@ -450,33 +210,21 @@ int DiskBackend::create_slot_file_(size_t size) {
     std::error_code ec;
     std::filesystem::create_directories(base, ec);
 
-    int fd = -1;
-    try {
-        fd = create_unlinked_temp_file(base, ".tms_slot_", O_CLOEXEC, "create buffered disk backup file");
-    } catch (const std::exception& e) {
-        SIMPLE_CHECK(false, e.what());
-    }
+    int fd = create_unlinked_temp_file(base, ".tms_slot_", O_CLOEXEC, "create buffered disk backup file");
     if (size > 0) {
 #if defined(__linux__)
         int fret = posix_fallocate(fd, 0, (off_t) size);
         if (fret != 0) {
             if (fret == EOPNOTSUPP || fret == ENOTSUP || fret == EINVAL) {
-                if (ftruncate(fd, (off_t) size) != 0) {
-                    int err = errno;
-                    (void)::close(fd);
-                    SIMPLE_CHECK(false, (std::string("ftruncate fallback failed: ") + strerror(err)).c_str());
-                }
+                SIMPLE_CHECK(ftruncate(fd, (off_t) size) == 0,
+                             (std::string("ftruncate fallback failed: ") + strerror(errno)).c_str());
             } else {
-                (void)::close(fd);
                 SIMPLE_CHECK(false, (std::string("posix_fallocate failed: ") + strerror(fret)).c_str());
             }
         }
 #else
-        if (ftruncate(fd, (off_t) size) != 0) {
-            int err = errno;
-            (void)::close(fd);
-            SIMPLE_CHECK(false, (std::string("ftruncate failed: ") + strerror(err)).c_str());
-        }
+        SIMPLE_CHECK(ftruncate(fd, (off_t) size) == 0,
+                     (std::string("ftruncate failed: ") + strerror(errno)).c_str());
 #endif
     }
     return fd;
@@ -502,4 +250,142 @@ void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     stream_chunked(slot.fd, gpu_ptr, size, staging_buf_, chunk_bytes_, /*to_disk=*/false);
     drop_page_cache(slot.fd, size);
 }
+#else
+bool DiskBackend::owns_process_resources_() const noexcept {
+    return owner_pid_ != 0 && ::getpid() == owner_pid_;
+}
+
+bool DiskBackend::matches_configured_dir_(const std::string& dir) const noexcept {
+    std::error_code ec;
+    std::filesystem::path normalized = std::filesystem::canonical(dir, ec);
+    return !ec && normalized.string() == dir_;
+}
+
+bool DiskBackend::is_configured() const {
+    return configured_ || !dir_.empty();
+}
+
+void DiskBackend::require_configured() {
+    if (!configured_) {
+        SIMPLE_CHECK(!dir_.empty(),
+                     "configure disk backup first: call set_disk_backup_dir(path) or set TMS_DISK_BACKUP_DIR");
+        configure_(dir_);
+    }
+}
+
+void DiskBackend::ensure_staging_buf_() {
+    SIMPLE_CHECK(owns_process_resources_(),
+                 "direct disk backup: inherited pre-fork disk backend cannot allocate staging buffer in child");
+    if (staging_buf_ != nullptr) return;
+    long page = sysconf(_SC_PAGESIZE);
+    SIMPLE_CHECK(page > 0, "direct disk backup: cannot query page size");
+    const size_t page_bytes = static_cast<size_t>(page);
+    const size_t alignment = std::max<size_t>(page_bytes, 4096);
+    SIMPLE_CHECK(chunk_bytes_ > 0 && chunk_bytes_ % alignment == 0,
+                 "direct disk backup: staging chunk must satisfy page and direct I/O alignments");
+    io_alignment_ = alignment;
+    void* buf = mmap(nullptr, chunk_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    SIMPLE_CHECK(buf != MAP_FAILED,
+                 (std::string("direct disk backup: anonymous mmap staging: ") + strerror(errno)).c_str());
+    SIMPLE_CHECK(reinterpret_cast<uintptr_t>(buf) % alignment == 0,
+                 "direct disk backup: mmap staging buffer is not aligned");
+    // Prevent concurrent fork() from marking O_DIRECT staging pages copy-on-write.
+    SIMPLE_CHECK(madvise(buf, chunk_bytes_, MADV_DONTFORK) == 0,
+                 (std::string("direct disk backup: madvise MADV_DONTFORK staging: ") + strerror(errno)).c_str());
+#ifdef MADV_NOHUGEPAGE
+    // Avoid THP collapse migration PTEs across the staging range on 64 KB-page systems.
+    if (madvise(buf, chunk_bytes_, MADV_NOHUGEPAGE) != 0) {}
 #endif
+    memset(buf, 0, chunk_bytes_);
+    CUDA_ERROR_CHECK(cudaHostRegister(buf, chunk_bytes_, cudaHostRegisterPortable));
+    staging_buf_ = buf;
+}
+
+void DiskBackend::configure_(const std::string& dir) {
+    const size_t resolved_chunk_bytes = chunk_bytes_ ? chunk_bytes_ : compute_disk_chunk_bytes_from_env();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    SIMPLE_CHECK(!ec, (std::string("direct disk backup: create directory: ") + ec.message()).c_str());
+    std::filesystem::path normalized_path = std::filesystem::canonical(dir, ec);
+    SIMPLE_CHECK(!ec, (std::string("direct disk backup: canonicalize directory: ") + ec.message()).c_str());
+    std::string normalized = normalized_path.string();
+    struct statfs fs{};
+    SIMPLE_CHECK(statfs(normalized.c_str(), &fs) == 0,
+                 (std::string("direct disk backup: statfs: ") + strerror(errno)).c_str());
+    SIMPLE_CHECK(fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC,
+                 "direct disk backup: tmpfs/ramfs cannot back disk offload");
+
+    dir_ = std::move(normalized);
+    owner_pid_ = ::getpid();
+    chunk_bytes_ = resolved_chunk_bytes;
+
+    int probe_fd = create_unlinked_temp_file(dir_, ".tms_probe_", O_DIRECT | O_CLOEXEC, "open O_DIRECT probe");
+    ensure_staging_buf_();
+
+    // Probe both directions through the actual registered staging buffer.
+    size_t n = io_alignment_;
+    memset(staging_buf_, 0xa5, n);
+    direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, true);
+    memset(staging_buf_, 0, n);
+    direct_io(probe_fd, staging_buf_, n, 0, io_alignment_, false);
+    for (size_t i = 0; i < n; ++i) {
+        SIMPLE_CHECK(static_cast<uint8_t*>(staging_buf_)[i] == 0xa5,
+                     "direct disk backup: direct probe data mismatch");
+    }
+    ::close(probe_fd);
+    configured_ = true;
+}
+
+void DiskBackend::stream_(int fd, void* gpu_ptr, size_t size, bool to_disk) {
+    for (size_t offset = 0; offset < size;) {
+        size_t n = std::min(chunk_bytes_, size - offset);
+        size_t padded = round_up(n, io_alignment_);
+        if (to_disk) {
+            CUDA_ERROR_CHECK(cudaMemcpy(staging_buf_, static_cast<uint8_t*>(gpu_ptr) + offset, n, cudaMemcpyDeviceToHost));
+            memset(static_cast<uint8_t*>(staging_buf_) + n, 0, padded - n);
+            direct_io(fd, staging_buf_, padded, offset, io_alignment_, true);
+        } else {
+            direct_io(fd, staging_buf_, padded, offset, io_alignment_, false);
+            CUDA_ERROR_CHECK(cudaMemcpy(static_cast<uint8_t*>(gpu_ptr) + offset, staging_buf_, n, cudaMemcpyHostToDevice));
+        }
+        offset += n;
+    }
+}
+
+void DiskBackend::offload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
+    SIMPLE_CHECK(configured_, "direct disk backend is not configured");
+    SIMPLE_CHECK(owns_process_resources_(),
+                 "direct disk backup: inherited pre-fork disk backend cannot be used in child process");
+    SIMPLE_CHECK(!slot.populated && slot.fd < 0, "direct disk backup: disk backup slot already populated");
+    size_t padded = round_up(size, io_alignment_);
+    SIMPLE_CHECK(padded <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
+                 "direct disk backup: file size overflow");
+
+    int fd = create_unlinked_temp_file(dir_, ".tms_slot_", O_DIRECT | O_CLOEXEC, "open O_DIRECT slot");
+    SIMPLE_CHECK(::ftruncate(fd, static_cast<off_t>(padded)) == 0,
+                 (std::string("direct disk backup: ftruncate padded file: ") + strerror(errno)).c_str());
+    stream_(fd, gpu_ptr, size, true);
+
+    slot.fd = fd;
+    slot.logical_bytes = size;
+    slot.padded_bytes = padded;
+    slot.populated = true;
+}
+
+void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
+    SIMPLE_CHECK(configured_ && owns_process_resources_() && slot.populated &&
+                 slot.fd >= 0 && slot.logical_bytes == size,
+                 "direct disk backup: missing/mismatched disk backup");
+    stream_(slot.fd, gpu_ptr, size, false);
+}
+#endif
+
+void DiskBackend::release(DiskBackupSlot& slot) {
+    if (slot.fd >= 0) {
+        (void)::close(slot.fd);
+        slot.fd = -1;
+    }
+    slot.logical_bytes = 0;
+    slot.padded_bytes = 0;
+    slot.populated = false;
+}

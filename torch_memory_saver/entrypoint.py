@@ -58,14 +58,6 @@ def _validate_region_args(
         )
 
 
-def _require_disk_configured(cdll) -> None:
-    if not cdll.tms_is_disk_backup_configured():
-        raise RuntimeError(
-            "configure disk backup first: call set_disk_backup_dir(path) "
-            "or set TMS_DISK_BACKUP_DIR"
-        )
-
-
 class TorchMemorySaver:
     def __init__(self):
         self._impl_ctor_kwargs = {}
@@ -215,6 +207,14 @@ class TorchMemorySaver:
         """Set the directory placement for disk backup."""
         if not isinstance(path, str) or not path or "\x00" in path:
             raise ValueError("path must be a nonempty string without NUL")
+        probe = os.path.abspath(path)
+        while not os.path.lexists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if not os.path.isdir(probe):
+            raise RuntimeError("direct disk backup: disk backup directory must be a directory")
         self._ensure_initialized()
         error = self._impl._binary_wrapper.cdll.tms_set_disk_backup_dir_checked(
             path.encode("utf-8")
@@ -324,8 +324,11 @@ class _TorchMemorySaverImpl:
             _sanity_checks()
         self._check_region_capabilities(enable_disk_backup, first_pause_only)
         cdll = self._binary_wrapper.cdll
-        if enable_disk_backup:
-            _require_disk_configured(cdll)
+        if enable_disk_backup and not cdll.tms_is_disk_backup_configured():
+            raise RuntimeError(
+                "configure disk backup first: call set_disk_backup_dir(path) "
+                "or set TMS_DISK_BACKUP_DIR"
+            )
 
         # See https://github.com/fzyzcjy/torch_memory_saver/pull/20#issuecomment-3047099047
         # Key by device too: a MemPool is bound to its creation device, so a
