@@ -2,7 +2,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+
+// Linux CUDA uses strict O_DIRECT offload (zero page cache). Other platforms
+// (ROCm, MUSA, MLU) keep buffered pread/pwrite where O_DIRECT + host-register is unvalidated.
 #if defined(USE_CUDA) && defined(__linux__)
+#define TMS_DIRECT_DISK_IO 1
+#else
+#define TMS_DIRECT_DISK_IO 0
+#endif
+
+#if TMS_DIRECT_DISK_IO
 #include <sys/types.h>
 #endif
 
@@ -21,7 +30,7 @@ struct DiskBackupSlot {
     bool populated = false;
 };
 
-// Synchronous O_DIRECT disk transfers through one pinned staging buffer.
+// Synchronous disk offload through one pinned staging buffer (O_DIRECT on Linux CUDA, buffered elsewhere).
 // All methods are serialized by the allocator metadata mutex.
 class TMS_HIDDEN DiskBackend {
 public:
@@ -38,7 +47,7 @@ public:
     void release(DiskBackupSlot& slot);
 
 private:
-#if defined(USE_CUDA) && defined(__linux__)
+#if TMS_DIRECT_DISK_IO
     bool matches_configured_dir_(const std::string& dir) const noexcept;
     bool owns_process_resources_() const noexcept;
     void ensure_staging_buf_();
@@ -48,13 +57,13 @@ private:
     pid_t owner_pid_ = 0;
     size_t io_alignment_ = 0;
     bool configured_ = false;
-#else
+#else  // !TMS_DIRECT_DISK_IO (buffered backend: ROCm, MUSA, MLU)
     void ensure_staging_buf_();
     std::string effective_dir_() const;
     void warn_once_if_not_real_disk_();
     int create_slot_file_(size_t size);
     bool checked_fs_ = false;
-#endif
+#endif  // TMS_DIRECT_DISK_IO
 
     std::string dir_;
     size_t chunk_bytes_;

@@ -14,7 +14,7 @@
 #if defined(__linux__)
 #include <sys/vfs.h>
 #endif
-#if defined(USE_CUDA) && defined(__linux__)
+#if TMS_DIRECT_DISK_IO
 #include <sys/mman.h>
 #endif
 
@@ -27,7 +27,7 @@
 
 namespace {
 
-#if !defined(USE_CUDA) || !defined(__linux__)
+#if !TMS_DIRECT_DISK_IO  // Buffered I/O helpers (ROCm, MUSA, MLU)
 void pwrite_all(int fd, const void* buf, size_t n, off_t offset) {
     size_t done = 0;
     while (done < n) {
@@ -78,7 +78,7 @@ void drop_page_cache(int fd, size_t size) {
     (void)size;
 #endif
 }
-#endif
+#endif  // !TMS_DIRECT_DISK_IO
 
 int create_unlinked_temp_file(const std::string& dir, const char* prefix, int open_flags,
                               const char* op_name) {
@@ -92,7 +92,7 @@ int create_unlinked_temp_file(const std::string& dir, const char* prefix, int op
     return fd;
 }
 
-#if (defined(USE_CUDA) && defined(__linux__)) || defined(TMS_TEST_DIRECT_IO_HELPERS)
+#if TMS_DIRECT_DISK_IO || defined(TMS_TEST_DIRECT_IO_HELPERS)  // O_DIRECT helpers
 size_t round_up(size_t n, size_t a) {
     SIMPLE_CHECK(a && n <= std::numeric_limits<size_t>::max() - (a - 1),
                  "direct disk backup: size/alignment overflow");
@@ -140,7 +140,7 @@ DiskBackend::DiskBackend(std::string dir, size_t chunk_bytes)
     : dir_(std::move(dir)), chunk_bytes_(chunk_bytes) {}
 
 DiskBackend::~DiskBackend() {
-#if defined(USE_CUDA) && defined(__linux__)
+#if TMS_DIRECT_DISK_IO
     if (owns_process_resources_() && staging_buf_ != nullptr) {
         cudaHostUnregister(staging_buf_);
         munmap(staging_buf_, chunk_bytes_);
@@ -154,7 +154,7 @@ void DiskBackend::set_dir(const std::string& dir) {
     if (dir.empty()) {
         throw std::runtime_error("direct disk backup: disk backup directory must be nonempty");
     }
-#if defined(USE_CUDA) && defined(__linux__)
+#if TMS_DIRECT_DISK_IO
     if (configured_) {
         if (!matches_configured_dir_(dir)) {
             throw std::runtime_error("direct disk backup: placement is immutable after configuration");
@@ -163,12 +163,12 @@ void DiskBackend::set_dir(const std::string& dir) {
     }
 #endif
     dir_ = dir;
-#if !defined(USE_CUDA) || !defined(__linux__)
+#if !TMS_DIRECT_DISK_IO
     checked_fs_ = false;
 #endif
 }
 
-#if !defined(USE_CUDA) || !defined(__linux__)
+#if !TMS_DIRECT_DISK_IO  // Buffered backend (ROCm, MUSA, MLU — upstream path)
 bool DiskBackend::is_configured() const {
     return true;
 }
@@ -250,7 +250,7 @@ void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
     stream_chunked(slot.fd, gpu_ptr, size, staging_buf_, chunk_bytes_, /*to_disk=*/false);
     drop_page_cache(slot.fd, size);
 }
-#else
+#else  // TMS_DIRECT_DISK_IO (Linux CUDA — strict O_DIRECT)
 bool DiskBackend::owns_process_resources_() const noexcept {
     return owner_pid_ != 0 && ::getpid() == owner_pid_;
 }
@@ -378,7 +378,7 @@ void DiskBackend::onload(void* gpu_ptr, size_t size, DiskBackupSlot& slot) {
                  "direct disk backup: missing/mismatched disk backup");
     stream_(slot.fd, gpu_ptr, size, false);
 }
-#endif
+#endif  // TMS_DIRECT_DISK_IO
 
 void DiskBackend::release(DiskBackupSlot& slot) {
     if (slot.fd >= 0) {
