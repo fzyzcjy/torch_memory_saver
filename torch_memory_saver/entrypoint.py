@@ -470,13 +470,15 @@ class _TorchMemorySaverImpl:
         finally:
             _THREAD_STATE.active_region_depth = prev_depth
             _THREAD_STATE.active_first_pause_depth = prev_fp_depth
-            actual_interesting = cdll.tms_get_interesting_region()
-            actual_cpu = cdll.tms_get_enable_cpu_backup()
-            actual_cpu_backend = cdll.tms_get_cpu_backup_backend().decode("utf-8")
-            actual_disk = cdll.tms_get_enable_disk_backup()
-            actual_first_pause_only = cdll.tms_get_first_pause_only()
-            actual_tag = cdll.tms_get_current_tag().decode("utf-8")
-            # Restore native TLS before exit checks can raise AssertionError.
+            assert cdll.tms_get_interesting_region()
+            assert cdll.tms_get_enable_cpu_backup() == enable_cpu_backup
+            assert (
+                cdll.tms_get_cpu_backup_backend().decode("utf-8")
+                == expected_cpu_backup_backend
+            )
+            assert cdll.tms_get_enable_disk_backup() == enable_disk_backup
+            assert cdll.tms_get_first_pause_only() == first_pause_only
+            assert cdll.tms_get_current_tag().decode("utf-8") == tag
             self._binary_wrapper.set_config(
                 tag=orig_tag,
                 interesting_region=orig_interesting_region,
@@ -485,12 +487,6 @@ class _TorchMemorySaverImpl:
                 enable_disk_backup=orig_enable_disk_backup,
                 first_pause_only=orig_first_pause_only,
             )
-            assert actual_interesting
-            assert actual_cpu == enable_cpu_backup
-            assert actual_cpu_backend == expected_cpu_backup_backend
-            assert actual_disk == enable_disk_backup
-            assert actual_first_pause_only == first_pause_only
-            assert actual_tag == tag
 
     @contextmanager
     def disable(self, dispose_mem_pool_after_use: bool = True):
