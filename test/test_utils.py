@@ -2,6 +2,7 @@ import builtins
 import os
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -245,3 +246,110 @@ if utils.is_musa():
         except RuntimeError:
             pytest.skip("preload hook binary is not built in this tree")
         assert path.name == "torch_memory_saver_hook_mode_preload.abi3.so"
+
+
+def _make_fake_cuda_torch(monkeypatch, *, initial_enabled: bool):
+    state = {"enabled": initial_enabled}
+    calls = []
+
+    def _snapshot():
+        return {"allocator_settings": {"expandable_segments": state["enabled"]}}
+
+    def _setter(setting: str):
+        calls.append(setting)
+        if setting == "expandable_segments:False":
+            state["enabled"] = False
+        elif setting == "expandable_segments:True":
+            state["enabled"] = True
+        else:
+            raise AssertionError(f"Unexpected allocator setting: {setting}")
+
+    fake_torch = SimpleNamespace(
+        version=SimpleNamespace(cuda="13.2", hip=None),
+        cuda=SimpleNamespace(memory=SimpleNamespace(_snapshot=_snapshot)),
+        _C=SimpleNamespace(_accelerator_setAllocatorSettings=_setter),
+    )
+    monkeypatch.setattr(entrypoint_mod, "is_mlu", lambda: False)
+    monkeypatch.setattr(entrypoint_mod, "is_musa", lambda: False)
+    monkeypatch.setattr(entrypoint_mod, "is_xpu", lambda: False)
+    monkeypatch.setattr(entrypoint_mod, "torch", fake_torch)
+    monkeypatch.setattr(entrypoint_mod, "_expandable_guard_depth", 0)
+    monkeypatch.setattr(entrypoint_mod, "_expandable_restore_needed", False)
+    return state, calls
+
+
+def test_cuda_expandable_segments_guard_nested_and_exception(monkeypatch):
+    state, calls = _make_fake_cuda_torch(monkeypatch, initial_enabled=True)
+
+    with entrypoint_mod._suspend_cuda_expandable_segments():
+        assert state["enabled"] is False
+        assert calls == ["expandable_segments:False"]
+        with entrypoint_mod._suspend_cuda_expandable_segments():
+            assert state["enabled"] is False
+            assert calls == ["expandable_segments:False"]
+        assert state["enabled"] is False
+    assert state["enabled"] is True
+    assert calls == ["expandable_segments:False", "expandable_segments:True"]
+    assert entrypoint_mod._expandable_guard_depth == 0
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with entrypoint_mod._suspend_cuda_expandable_segments():
+            assert state["enabled"] is False
+            raise RuntimeError("boom")
+    assert state["enabled"] is True
+    assert entrypoint_mod._expandable_guard_depth == 0
+    assert entrypoint_mod._expandable_restore_needed is False
+
+
+def test_cuda_expandable_segments_guard_noop_when_initially_false(monkeypatch):
+    state, calls = _make_fake_cuda_torch(monkeypatch, initial_enabled=False)
+
+    with entrypoint_mod._suspend_cuda_expandable_segments():
+        assert state["enabled"] is False
+    assert state["enabled"] is False
+    assert calls == []
+
+
+def test_cuda_expandable_segments_guard_concurrent_threads(monkeypatch):
+    state, calls = _make_fake_cuda_torch(monkeypatch, initial_enabled=True)
+    both_entered = threading.Barrier(2)
+    t1_exited = threading.Event()
+    errors = []
+
+    def worker1():
+        try:
+            with entrypoint_mod._suspend_cuda_expandable_segments():
+                both_entered.wait(timeout=5)
+                assert state["enabled"] is False
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            t1_exited.set()
+
+    def worker2():
+        try:
+            with entrypoint_mod._suspend_cuda_expandable_segments():
+                both_entered.wait(timeout=5)
+                assert t1_exited.wait(timeout=5)
+                # Must stay False while worker2 is still inside the guarded scope.
+                assert state["enabled"] is False
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker1), threading.Thread(target=worker2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+        assert not t.is_alive()
+
+    assert not errors
+    assert state["enabled"] is True
+    assert calls == ["expandable_segments:False", "expandable_segments:True"]
+    assert entrypoint_mod._expandable_guard_depth == 0
+
+
+def test_cuda_sanity_checks_allows_env_when_runtime_setter_available(monkeypatch):
+    _make_fake_cuda_torch(monkeypatch, initial_enabled=True)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    entrypoint_mod._sanity_checks()

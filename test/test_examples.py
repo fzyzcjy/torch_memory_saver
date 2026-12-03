@@ -18,6 +18,7 @@ from examples import (
     rocm_vmm_adjacent_host_register,
     cpu_backup,
     disk_backup,
+    expandable_segments,
     rl_example,
     multi_device,
     multi_device_torch_mode,
@@ -292,6 +293,29 @@ def test_nested_region():
         change_env("TMS_INIT_ENABLE_CPU_BACKUP", "1")
     ):
         _test_core(nested_region.run, hook_mode="preload")
+
+
+@_skip_on_xpu
+@_skip_on_musa
+@pytest.mark.skipif(
+    sys.platform != "linux" or torch.version.hip is not None or is_mlu(),
+    reason="CUDA expandable_segments runtime guard is Linux CUDA-only",
+)
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_expandable_segments(hook_mode):
+    with change_env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"):
+        _test_core(expandable_segments.run, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@_skip_on_musa
+@pytest.mark.skipif(
+    sys.platform != "linux" or torch.version.hip is not None or is_mlu(),
+    reason="CUDA expandable_segments runtime guard is Linux CUDA-only",
+)
+def test_expandable_segments_cuda_graph():
+    with change_env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"):
+        _test_core(expandable_segments.run_cuda_graph, hook_mode="preload")
 
 
 def _test_core(fn, hook_mode):
