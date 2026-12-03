@@ -6,7 +6,6 @@ import numpy as np
 import logging
 import os
 import re
-import shutil
 import sys
 import threading
 import weakref
@@ -52,7 +51,8 @@ def _read_disk_backup_info(cdll) -> dict:
     return json.loads(cdll.tms_get_disk_backup_info().decode("utf-8", errors="replace"))
 
 
-_SPILL_DIR_RE = re.compile(r"^pid_\d+(?:_[A-Za-z0-9]+)?\Z")
+_SPILL_DIR_RE = re.compile(r"^pid_\d+_[A-Za-z0-9]{6}\Z")
+_SPILL_FILE_RE = re.compile(r"^(?:slot_\d+|probe)\.bin\Z")
 
 
 def _torch_supports_detached_mempool_free() -> bool:
@@ -103,10 +103,20 @@ def _require_disk_configured(cdll) -> None:
 def _remove_stale_spill_dirs(path: str) -> None:
     if not os.path.isdir(path):
         return
-    for entry in os.listdir(path):
-        entry_path = os.path.join(path, entry)
-        if _SPILL_DIR_RE.match(entry) and os.path.isdir(entry_path) and not os.path.islink(entry_path):
-            shutil.rmtree(entry_path)
+    # Only delete dirs holding nothing but TMS spill files.
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if not _SPILL_DIR_RE.match(entry.name) or not entry.is_dir(follow_symlinks=False):
+                continue
+            with os.scandir(entry.path) as sub_entries:
+                children = list(sub_entries)
+            if all(
+                child.is_file(follow_symlinks=False) and _SPILL_FILE_RE.match(child.name)
+                for child in children
+            ):
+                for child in children:
+                    os.unlink(child.path)
+                os.rmdir(entry.path)
 
 
 class TorchMemorySaver:

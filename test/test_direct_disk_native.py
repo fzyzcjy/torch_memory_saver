@@ -163,14 +163,18 @@ def test_region_backup_validation_and_version_gate(tmp_path, monkeypatch):
                 pass
 
     stale_root = tmp_path / "stale_spill"
-    for name in ("pid_999999", "pid_123_abc123"):
+    for name in ("pid_999999_abcdef", "pid_123_abc123"):
         stale_sub = stale_root / name
         stale_sub.mkdir(parents=True)
         (stale_sub / "slot_1.bin").write_bytes(b"stale")
+    foreign = stale_root / "pid_42_zzzzzz"
+    (foreign / "nested").mkdir(parents=True)
+    (foreign / "user.txt").write_bytes(b"user")
     keep_file = stale_root / "keep.txt"
     keep_file.write_bytes(b"keep")
     tms.clear_disk_backup_dir(str(stale_root))
-    assert [p.name for p in stale_root.iterdir()] == ["keep.txt"]
+    assert sorted(p.name for p in stale_root.iterdir()) == ["keep.txt", "pid_42_zzzzzz"]
+    assert (foreign / "user.txt").read_bytes() == b"user"
 
     tms_torch = TorchMemorySaver()
     tms_torch.hook_mode = "torch"
