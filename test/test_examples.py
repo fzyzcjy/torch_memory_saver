@@ -7,6 +7,7 @@ import subprocess
 import sys
 import traceback
 import torch
+from torch.torch_version import TorchVersion
 import torch_memory_saver
 from torch_memory_saver.testing_utils import get_device_module, is_mlu, is_musa, is_xpu
 from torch_memory_saver.utils import change_env
@@ -296,6 +297,17 @@ _EXPANDABLE_ALLOC_CONF = "max_split_size_mb:64,garbage_collection_threshold:0.7,
 def test_expandable_segments(hook_mode):
     with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
         _test_core(expandable_segments.run, hook_mode=hook_mode)
+
+
+@_linux_cuda_only
+@pytest.mark.skipif(
+    TorchVersion(str(torch.__version__)) < (2, 9, 0),
+    reason="PYTORCH_ALLOC_CONF requires PyTorch >= 2.9",
+)
+def test_expandable_segments_pytorch_alloc_conf(monkeypatch):
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF)
+    _test_core(expandable_segments.run, hook_mode="torch")
 
 
 @_linux_cuda_only

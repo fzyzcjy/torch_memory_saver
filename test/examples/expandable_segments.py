@@ -1,4 +1,5 @@
 import os
+import warnings
 
 import torch
 from torch_memory_saver import torch_memory_saver
@@ -14,17 +15,27 @@ def _segment_for(tensor: torch.Tensor) -> dict:
     raise AssertionError(f"No allocator segment found for ptr {hex(ptr)}")
 
 
-def _assert_allocator_settings(*, expandable: bool):
+def _assert_allocator_settings(
+    *,
+    expandable: bool,
+    max_split_mb: int = 64,
+    gc_threshold: float = 0.7,
+    check_divisions: bool = True,
+):
     settings = torch.cuda.memory._snapshot()["allocator_settings"]
     assert bool(settings["expandable_segments"]) is expandable, settings
-    assert settings["max_split_size"] == 64 * 1024 * 1024, settings
-    assert settings["garbage_collection_threshold"] == 0.7, settings
-    assert settings["roundup_power2_divisions"]["2"] == 4, settings
-    assert settings["roundup_power2_divisions"]["4"] == 8, settings
+    assert settings["max_split_size"] == max_split_mb * 1024 * 1024, settings
+    assert settings["garbage_collection_threshold"] == gc_threshold, settings
+    if check_divisions:
+        assert settings["roundup_power2_divisions"]["2"] == 4, settings
+        assert settings["roundup_power2_divisions"]["4"] == 8, settings
 
 
 def run(hook_mode: str):
-    assert "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    assert any(
+        "expandable_segments:True" in os.environ.get(k, "")
+        for k in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    )
     _assert_allocator_settings(expandable=True)
 
     torch_memory_saver.hook_mode = hook_mode
@@ -78,6 +89,37 @@ def run(hook_mode: str):
     except RuntimeError:
         pass
     _assert_allocator_settings(expandable=True)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        torch.cuda.memory._set_allocator_settings("max_split_size_mb:32,expandable_segments:False")
+    _assert_allocator_settings(expandable=False, max_split_mb=32, gc_threshold=0.0, check_divisions=False)
+    with torch_memory_saver.region(tag="rt_off", enable_cpu_backup=True):
+        _assert_allocator_settings(expandable=False, max_split_mb=32, gc_threshold=0.0, check_divisions=False)
+        t_rt_off = torch.full((4 * 1024 * 1024,), 13.0, dtype=torch.float32, device="cuda")
+    _assert_allocator_settings(expandable=False, max_split_mb=32, gc_threshold=0.0, check_divisions=False)
+    torch_memory_saver.pause("rt_off")
+    torch_memory_saver.resume("rt_off")
+    assert torch.all(t_rt_off == 13.0).item()
+    _assert_allocator_settings(expandable=False, max_split_mb=32, gc_threshold=0.0, check_divisions=False)
+    del t_rt_off
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        torch.cuda.memory._set_allocator_settings(
+            "max_split_size_mb:128,garbage_collection_threshold:0.5,expandable_segments:True"
+        )
+    _assert_allocator_settings(expandable=True, max_split_mb=128, gc_threshold=0.5, check_divisions=False)
+    ext_rt = torch.full((16 * 1024 * 1024,), 17.0, dtype=torch.float32, device="cuda")
+    assert _segment_for(ext_rt).get("is_expandable") is True
+    with torch_memory_saver.region(tag="rt_on", enable_cpu_backup=True):
+        _assert_allocator_settings(expandable=False, max_split_mb=128, gc_threshold=0.5, check_divisions=False)
+        t_rt = torch.full((16 * 1024 * 1024,), 23.0, dtype=torch.float32, device="cuda")
+    _assert_allocator_settings(expandable=True, max_split_mb=128, gc_threshold=0.5, check_divisions=False)
+    torch_memory_saver.pause("rt_on")
+    torch_memory_saver.resume("rt_on")
+    assert torch.all(t_rt == 23.0).item()
+    assert torch.all(ext_rt == 17.0).item()
 
 
 def run_cuda_graph(hook_mode: str):

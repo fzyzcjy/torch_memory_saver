@@ -654,19 +654,10 @@ def _suspend_cuda_expandable_segments():
 
     with _EXPANDABLE_SEGMENTS_LOCK:
         if _expandable_guard_depth == 0:
-            settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
-            val = settings.get("expandable_segments")
-            enabled = bool(val) if isinstance(val, bool) else None
-            if enabled is None and any(
-                "expandable_segments:True" in os.environ.get(k, "")
-                for k in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
-            ):
-                raise RuntimeError(
-                    "TorchMemorySaver is disabled for the current process because expandable_segments is not supported yet."
-                )
-            if enabled:
-                raw_conf = settings.get("PYTORCH_CUDA_ALLOC_CONF")
-                orig_conf = raw_conf.strip() if isinstance(raw_conf, str) else ""
+            settings = torch.cuda.memory._snapshot()["allocator_settings"]
+            if settings["expandable_segments"]:
+                # PyTorch records last_allocator_settings_ (from env or runtime setter) under this key.
+                orig_conf = (settings.get("PYTORCH_CUDA_ALLOC_CONF") or "").strip()
                 setter(_disable_expandable_in_conf(orig_conf))
                 _expandable_restore_conf = orig_conf or "expandable_segments:True"
             else:
