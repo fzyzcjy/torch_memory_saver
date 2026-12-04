@@ -9,8 +9,59 @@
 #include <algorithm>
 #include <set>
 
+#if !TMS_ROCM_LEGACY_CHUNKED && !defined(USE_XPU)
+namespace {
+class ScopedCudaDevice {
+public:
+    explicit ScopedCudaDevice(CUdevice target_device)
+        : target_(static_cast<int>(target_device)) {
+#if defined(USE_CUDA)
+        CURESULT_CHECK(cuCtxGetCurrent(&saved_ctx_));
+        if (saved_ctx_ != nullptr) {
+            CUdevice ctx_dev = 0;
+            CURESULT_CHECK(cuCtxGetDevice(&ctx_dev));
+            original_ = static_cast<int>(ctx_dev);
+        } else {
+            CUDA_ERROR_CHECK(cudaGetDevice(&original_));
+        }
+#else
+        CUDA_ERROR_CHECK(cudaGetDevice(&original_));
+#endif
+        if (original_ != target_) {
+            CUDA_ERROR_CHECK(cudaSetDevice(target_));
+            switched_ = true;
+        }
+    }
+    ~ScopedCudaDevice() {
+        if (!switched_) {
+            return;
+        }
+#if defined(USE_CUDA)
+        if (saved_ctx_ != nullptr) {
+            CURESULT_CHECK(cuCtxSetCurrent(saved_ctx_));
+            return;
+        }
+#endif
+        if (original_ >= 0) {
+            CUDA_ERROR_CHECK(cudaSetDevice(original_));
+        }
+    }
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+private:
+#if defined(USE_CUDA)
+    CUcontext saved_ctx_ = nullptr;
+#endif
+    int original_ = -1;
+    int target_ = -1;
+    bool switched_ = false;
+};
+}  // namespace
+#endif
+
 TorchMemorySaver::TorchMemorySaver()
-    : disk_backend_(compute_disk_backup_dir_from_env(), compute_disk_chunk_bytes_from_env()) {
+    : disk_backend_(compute_disk_backup_dir_from_env(), 0) {
 #if TMS_SUPPORTS_RETAIN_CPU_BACKUP
     retain_cpu_backup_.store(get_bool_env_var("TMS_RETAIN_CPU_BACKUP"));
 #endif
@@ -28,13 +79,17 @@ cudaError_t TorchMemorySaver::malloc(
     const std::string& tag,
     const bool enable_cpu_backup,
     const CpuBackupKind cpu_backup_kind,
-    const bool enable_disk_backup) {
+    const bool enable_disk_backup,
+    const bool first_pause_only) {
     // Enforce here, not only in the Python layer: an assert is stripped under
     // python -O and bypassed by direct C-API / env-var use.
+    SIMPLE_CHECK(!first_pause_only || enable_cpu_backup || enable_disk_backup,
+                 "backup_policy='first_pause' requires enable_cpu_backup or enable_disk_backup");
     SIMPLE_CHECK(!(enable_cpu_backup && enable_disk_backup),
                  "cpu_backup and disk_backup are mutually exclusive");
 #if TMS_ROCM_LEGACY_CHUNKED
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on the ROCm 6.x legacy chunked path");
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on the ROCm 6.x legacy chunked path");
     return ROCmHIPImplementation::rocm_malloc(
         ptr,
         device,
@@ -47,9 +102,17 @@ cudaError_t TorchMemorySaver::malloc(
 
 #elif defined(USE_XPU)
     SIMPLE_CHECK(!enable_disk_backup, "disk backup is not supported on Intel XPU");
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on Intel XPU");
     return XPUImplementation::xpu_malloc(ptr, device, raw_size, tag, enable_cpu_backup, allocation_metadata_, allocator_metadata_mutex_);
 
 #else
+#if defined(USE_MUSA) || defined(USE_MLU)
+    SIMPLE_CHECK(!first_pause_only, "backup_policy='first_pause' is not supported on MUSA or MLU");
+#endif
+    if (enable_disk_backup) {
+        const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
+        disk_backend_.require_configured();
+    }
     const size_t allocation_size = CUDAUtils::cu_mem_get_allocation_size(raw_size, device);
     const uint64_t memory_margin_bytes = memory_margin_bytes_.load();
     if (memory_margin_bytes > 0) {
@@ -84,7 +147,8 @@ cudaError_t TorchMemorySaver::malloc(
             AllocationMetadata{
                 raw_size, device, tag, AllocationState::ACTIVE,
                 enable_cpu_backup, CpuBackupSlot{cpu_backup_kind, nullptr, 0},
-                enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle}
+                enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle,
+                first_pause_only}
         );
     }
 
@@ -119,7 +183,10 @@ cudaError_t TorchMemorySaver::free(void *ptr) {
         allocation_metadata_.erase(ptr);
     }
 
-    CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    {
+        ScopedCudaDevice dev_guard(metadata.device);
+        CUDA_ERROR_CHECK(cudaDeviceSynchronize());
+    }
 
     if (AllocationState::ACTIVE == metadata.state) {
         CURESULT_CHECK(cuMemUnmap((CUdeviceptr) ptr, metadata.allocation_size));
@@ -131,6 +198,7 @@ cudaError_t TorchMemorySaver::free(void *ptr) {
     cpu_backuper::release(metadata.cpu_backup);
 
     if (metadata.enable_disk_backup) {
+        const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
         disk_backend_.release(metadata.disk);
     }
 
@@ -208,9 +276,21 @@ cudaError_t TorchMemorySaver::pause(const std::string& tag) {
         }
 
         if (metadata.enable_cpu_backup) {
-            cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
+            if (metadata.first_pause_only && metadata.cpu_backup.data != nullptr) {
+                SIMPLE_CHECK(metadata.cpu_backup.size == metadata.raw_size,
+                             "first_pause cpu_backup slot size mismatch on skip");
+            } else {
+                ScopedCudaDevice dev_guard(metadata.device);
+                cpu_backuper::offload(ptr, metadata.raw_size, metadata.cpu_backup);
+            }
         } else if (metadata.enable_disk_backup) {
-            disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);
+            if (metadata.first_pause_only && metadata.disk.populated) {
+                SIMPLE_CHECK(metadata.disk.fd >= 0 && metadata.disk.logical_bytes == metadata.raw_size,
+                             "first_pause disk slot state mismatch on skip");
+            } else {
+                ScopedCudaDevice dev_guard(metadata.device);
+                disk_backend_.offload(ptr, metadata.raw_size, metadata.disk);
+            }
         }
 
         CURESULT_CHECK(cuMemUnmap((CUdeviceptr) ptr, metadata.allocation_size));
@@ -279,13 +359,22 @@ cudaError_t TorchMemorySaver::resume(const std::string& tag) {
 #endif
 
         if (metadata.enable_cpu_backup) {
-            cpu_backuper::onload(
-                ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
-            if (!retain_cpu_backup) {
+            {
+                ScopedCudaDevice dev_guard(metadata.device);
+                cpu_backuper::onload(
+                    ptr, metadata.raw_size, metadata.device, metadata.cpu_backup);
+            }
+            if (!retain_cpu_backup && !metadata.first_pause_only) {
                 cpu_backuper::release(metadata.cpu_backup);
             }
         } else if (metadata.enable_disk_backup) {
-            disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
+            {
+                ScopedCudaDevice dev_guard(metadata.device);
+                disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
+            }
+            if (!metadata.first_pause_only) {
+                disk_backend_.release(metadata.disk);
+            }
         }
 
 #ifdef TMS_DEBUG_LOG

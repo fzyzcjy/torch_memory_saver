@@ -55,12 +55,21 @@ public:
         enable_disk_backup_ = value;
     }
 
+    bool first_pause_only() const {
+        return first_pause_only_;
+    }
+
+    void set_first_pause_only(bool value) {
+        first_pause_only_ = value;
+    }
+
 private:
     std::optional<bool> is_interesting_region_;
     std::optional<bool> enable_cpu_backup_;
     CpuBackupKind cpu_backup_kind_ = cpu_backup_kind_from_str(
         std::getenv("TMS_INIT_CPU_BACKUP_BACKEND"));
     std::optional<bool> enable_disk_backup_;
+    bool first_pause_only_ = false;
 };
 static thread_local ThreadLocalConfig thread_local_config;
 
@@ -77,7 +86,7 @@ cudaError_t cudaMalloc(void **ptr, size_t size) {
         return TorchMemorySaver::instance().malloc(
             ptr, CUDAUtils::cu_ctx_get_device(), size, thread_local_config.current_tag_,
             thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-            thread_local_config.enable_disk_backup());
+            thread_local_config.enable_disk_backup(), thread_local_config.first_pause_only());
     } else {
         return APIForwarder::call_real_cuda_malloc(ptr, size);
     }
@@ -101,7 +110,7 @@ void *tms_torch_malloc(ssize_t size, int device, cudaStream_t stream) {
     CUDA_ERROR_CHECK(TorchMemorySaver::instance().malloc(
         &ptr, CUDAUtils::cu_device_get(device), size, thread_local_config.current_tag_,
         thread_local_config.enable_cpu_backup(), thread_local_config.cpu_backup_kind(),
-        thread_local_config.enable_disk_backup()));
+        thread_local_config.enable_disk_backup(), thread_local_config.first_pause_only()));
     return ptr;
 }
 
@@ -110,9 +119,6 @@ void tms_torch_free(void *ptr, ssize_t ssize, int device, cudaStream_t stream) {
     std::cout << "[torch_memory_saver.cpp] entrypoint::tms_torch_free "
               << " ptr=" << ptr << " ssize=" << ssize << " device=" << device << " stream=" << stream
               << std::endl;
-#endif
-#if !defined(USE_XPU) && !defined(USE_MLU)
-    SIMPLE_CHECK(thread_local_config.is_interesting_region(), "only support interesting region");
 #endif
     CUDA_ERROR_CHECK(TorchMemorySaver::instance().free(ptr));
 }
@@ -163,9 +169,39 @@ void tms_set_enable_disk_backup(bool enable_disk_backup) {
     thread_local_config.set_enable_disk_backup(enable_disk_backup);
 }
 
+bool tms_get_first_pause_only() {
+    return thread_local_config.first_pause_only();
+}
+
+void tms_set_first_pause_only(bool first_pause_only) {
+    thread_local_config.set_first_pause_only(first_pause_only);
+}
+
+bool tms_supports_first_pause_only() {
+#if TMS_ROCM_LEGACY_CHUNKED || defined(USE_XPU) || defined(USE_MUSA) || defined(USE_MLU)
+    return false;
+#else
+    return true;
+#endif
+}
+
+bool tms_is_disk_backup_configured() {
+    return TorchMemorySaver::instance().is_disk_backup_configured();
+}
+
 void tms_set_disk_backup_dir(const char* dir) {
     SIMPLE_CHECK(dir != nullptr, "disk backup dir should not be null");
-    TorchMemorySaver::instance().set_disk_backup_dir(std::string(dir));
+    try { TorchMemorySaver::instance().set_disk_backup_dir(std::string(dir)); }
+    catch (const std::exception& e) { SIMPLE_CHECK(false, e.what()); }
+}
+
+const char* tms_set_disk_backup_dir_checked(const char* dir) {
+    static thread_local std::string error;
+    try {
+        if (!dir) throw std::invalid_argument("disk backup dir should not be null");
+        TorchMemorySaver::instance().set_disk_backup_dir(std::string(dir));
+        return nullptr;
+    } catch (const std::exception& e) { error = e.what(); return error.c_str(); }
 }
 
 void set_memory_margin_bytes(uint64_t value) {

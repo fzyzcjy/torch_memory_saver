@@ -7,8 +7,9 @@ import subprocess
 import sys
 import traceback
 import torch
+from torch.torch_version import TorchVersion
 import torch_memory_saver
-from torch_memory_saver.testing_utils import get_device_module, is_musa, is_xpu
+from torch_memory_saver.testing_utils import get_device_module, is_mlu, is_musa, is_xpu
 from torch_memory_saver.utils import change_env
 
 from examples import (
@@ -18,6 +19,7 @@ from examples import (
     rocm_vmm_adjacent_host_register,
     cpu_backup,
     disk_backup,
+    expandable_segments,
     rl_example,
     multi_device,
     multi_device_torch_mode,
@@ -43,6 +45,10 @@ _skip_on_lupine = pytest.mark.skipif(
 )
 _xpu_only = pytest.mark.skipif(not _IS_XPU, reason="XPU-specific path")
 _rocm_only = pytest.mark.skipif(torch.version.hip is None, reason="ROCm-specific path")
+_linux_cuda_only = pytest.mark.skipif(
+    sys.platform != "linux" or torch.version.hip is not None or _IS_XPU or _IS_MUSA or is_mlu(),
+    reason="Linux CUDA-only path",
+)
 _device_module = get_device_module()
 _multi_device_only = pytest.mark.skipif(
     _device_module.device_count() < 2,
@@ -114,10 +120,40 @@ def test_cpu_backup_preload_backend_from_env():
         _test_core(cpu_backup.run_preload_backend_from_env, hook_mode="preload")
 
 
+@_skip_on_xpu
 @_skip_on_lupine
+@pytest.mark.skipif(
+    torch.version.hip is not None and int(torch.version.hip.split(".", 1)[0]) < 7,
+    reason="Disk backup requires ROCm >= 7.0",
+)
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_disk_backup(hook_mode):
     _test_core(disk_backup.run, hook_mode=hook_mode)
+
+
+@_linux_cuda_only
+@_skip_on_lupine
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_disk_backup_multi_instance_and_first_pause(hook_mode):
+    _test_core(disk_backup.run_multi_instance_and_first_pause, hook_mode=hook_mode)
+
+
+@_linux_cuda_only
+@_skip_on_lupine
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_disk_backup_env_and_set_dir_auto_configure(hook_mode):
+    _test_core(disk_backup.run_env_and_set_dir_auto_configure, hook_mode=hook_mode)
+
+
+@_skip_on_xpu
+@_skip_on_musa
+@pytest.mark.skipif(
+    is_mlu() or (torch.version.hip is not None and int(torch.version.hip.split(".", 1)[0]) < 7),
+    reason="backup_policy='first_pause' requires CUDA or ROCm >= 7.0",
+)
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_cpu_backup_first_pause(hook_mode):
+    _test_core(cpu_backup.run_backup_policy_first_pause, hook_mode=hook_mode)
 
 
 @_skip_on_xpu
@@ -253,6 +289,33 @@ def test_nested_region():
         _test_core(nested_region.run, hook_mode="preload")
 
 
+_EXPANDABLE_ALLOC_CONF = "max_split_size_mb:64,garbage_collection_threshold:0.7,roundup_power2_divisions:[2:4,4:8],expandable_segments:True"
+
+
+@_linux_cuda_only
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_expandable_segments(hook_mode):
+    with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
+        _test_core(expandable_segments.run, hook_mode=hook_mode)
+
+
+@_linux_cuda_only
+@pytest.mark.skipif(
+    TorchVersion(str(torch.__version__)) < (2, 9, 0),
+    reason="PYTORCH_ALLOC_CONF requires PyTorch >= 2.9",
+)
+def test_expandable_segments_pytorch_alloc_conf(monkeypatch):
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF)
+    _test_core(expandable_segments.run, hook_mode="torch")
+
+
+@_linux_cuda_only
+def test_expandable_segments_cuda_graph():
+    with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
+        _test_core(expandable_segments.run_cuda_graph, hook_mode="preload")
+
+
 def _test_core(fn, hook_mode):
     ctx = torch_memory_saver.configure_subprocess() if hook_mode == "preload" else nullcontext()
     with ctx:
@@ -265,7 +328,11 @@ def _run_in_subprocess(fn, fn_kwargs):
     proc = ctx.Process(target=_subprocess_fn_wrapper, args=(fn, fn_kwargs, output_queue))
     proc.start()
     proc.join()
-    success = output_queue.get() if fn_kwargs.get("hook_mode", "torch") == "torch" else proc.exitcode == 0
+    success = (
+        (proc.exitcode == 0 and output_queue.get())
+        if fn_kwargs.get("hook_mode", "torch") == "torch"
+        else proc.exitcode == 0
+    )
     assert success
 
 

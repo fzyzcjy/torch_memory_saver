@@ -8,6 +8,7 @@ from ctypes.util import find_library
 import torch
 
 from torch_memory_saver import torch_memory_saver
+from torch_memory_saver.entrypoint import _torch_supports_detached_mempool_free
 from torch_memory_saver.testing_utils import empty_cache, get_device, get_device_module, is_mlu
 
 
@@ -174,6 +175,111 @@ def run(hook_mode: str):
 
                 _assert_cpu_backup_released_on_allocation_free(device=device_id, paused=False)
                 _assert_cpu_backup_released_on_allocation_free(device=device_id, paused=True)
+
+
+def run_backup_policy_first_pause(hook_mode: str):
+    torch_memory_saver.hook_mode = hook_mode
+    logging.basicConfig(level=logging.DEBUG, stream=sys.stdout)
+    assert torch_memory_saver.retain_cpu_backup is False
+
+    device = get_device()
+    mod = get_device_module()
+    if hook_mode == "torch" and not _torch_supports_detached_mempool_free():
+        try:
+            with torch_memory_saver.region(
+                tag="ro_unsupported", enable_cpu_backup=True, backup_policy="first_pause"
+            ):
+                pass
+        except NotImplementedError:
+            return
+        raise AssertionError("expected NotImplementedError for first_pause in torch mode < 2.8")
+
+    tms2 = torch_memory_saver.__class__()
+    tms2.hook_mode = hook_mode
+    with torch_memory_saver.region(
+        tag="ro_open", enable_cpu_backup=True, backup_policy="first_pause"
+    ):
+        _ = torch.empty((1024,), dtype=torch.float32, device=device)
+        for bad_call in (
+            lambda: torch_memory_saver.pause(),
+            lambda: torch_memory_saver.pause("ro_open"),
+            lambda: tms2.pause(),
+        ):
+            try:
+                bad_call()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("pause() succeeded inside an open first_pause region")
+    empty_cache()
+
+    backends = ["pinned"] if torch.version.hip else ["pinned", "mmap"]
+    ro_oracles = {}
+    ro_tensors = {}
+    for idx, backend in enumerate(backends):
+        oracle = _make_pattern(size=4096, offset=11 + idx * 26).to(torch.float32)
+        with torch_memory_saver.region(
+            tag=f"ro_{backend}",
+            enable_cpu_backup=True,
+            cpu_backup_backend=backend,
+            backup_policy="first_pause",
+        ):
+            tensor = oracle.to(device)
+        ro_oracles[backend] = oracle
+        ro_tensors[backend] = tensor
+
+    rw_initial = _make_pattern(size=4096, offset=71).to(torch.float32)
+    rw_updated = _make_pattern(size=4096, offset=93).to(torch.float32)
+    with torch_memory_saver.region(tag="rw", enable_cpu_backup=True):
+        rw = rw_initial.to(device)
+
+    torch_memory_saver.pause()
+    ro_ptrs = {
+        b: torch_memory_saver.get_cpu_backup(t, zero_copy=True).data_ptr()
+        for b, t in ro_tensors.items()
+    }
+
+    torch_memory_saver.resume()
+    for b, t in ro_tensors.items():
+        assert torch.equal(t.cpu(), ro_oracles[b])
+        # first_pause keeps CPU shadows across non-retaining resume.
+        assert torch_memory_saver.get_cpu_backup(t, zero_copy=True).data_ptr() == ro_ptrs[b]
+    assert torch.equal(rw.cpu(), rw_initial)
+    assert torch_memory_saver.get_cpu_backup(rw) is None
+
+    # Mutate all tensors on GPU: second pause skips D2H for first_pause slots.
+    for t in ro_tensors.values():
+        t.fill_(999.0)
+    rw.copy_(rw_updated.to(device))
+
+    torch_memory_saver.pause()
+    torch_memory_saver.resume()
+
+    for b, t in ro_tensors.items():
+        assert torch.equal(t.cpu(), ro_oracles[b])
+        assert torch.equal(torch_memory_saver.get_cpu_backup(t, zero_copy=True), ro_oracles[b])
+        assert torch_memory_saver.get_cpu_backup(t, zero_copy=True).data_ptr() == ro_ptrs[b]
+    assert torch.equal(rw.cpu(), rw_updated)
+
+    # Exiting a first_pause region detaches its local pool so reuse allocates fresh backups and del reclaims host RAM.
+    for cycle in range(2):
+        oracle = _make_pattern(size=4096, offset=120 + cycle * 30).to(torch.float32)
+        with tms2.region(tag="ro_reuse", enable_cpu_backup=True, backup_policy="first_pause"):
+            reused = oracle.to(device)
+        torch_memory_saver.pause(tag="ro_reuse")
+        backup_ptr = tms2.get_cpu_backup(reused, zero_copy=True).data_ptr()
+        assert _host_pointer_is_allocated(backup_ptr)
+        torch_memory_saver.resume(tag="ro_reuse")
+        assert torch.equal(reused.cpu(), oracle)
+        del reused
+        gc.collect()
+        empty_cache()
+        mod.synchronize()
+        assert not _host_pointer_is_allocated(backup_ptr)
+
+    ro_tensors.clear()
+    del rw
+    empty_cache()
 
 
 def run_retain_from_env(hook_mode: str):

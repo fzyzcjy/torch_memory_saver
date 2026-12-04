@@ -82,7 +82,7 @@ torch_memory_saver.resume()
 assert tensor1[0] == 42, "content is kept unchanged"
 ```
 
-The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. Both backends release the host shadow on resume unless retention is enabled.
+The default host shadow is pinned (`cpu_backup_backend="pinned"`). If process RSS remains resident after a non-retaining resume with the pinned backend, CUDA/MUSA/MLU users can select `cpu_backup_backend="mmap"` (or `TMS_INIT_CPU_BACKUP_BACKEND=mmap`) so releasing the host shadow uses `munmap` instead of `cudaFreeHost`. Both backends release mutable (`backup_policy="every_pause"`) host shadows on resume unless `retain_cpu_backup` is enabled.
 
 ```python
 with torch_memory_saver.region(enable_cpu_backup=True, cpu_backup_backend="mmap"):
@@ -104,24 +104,42 @@ Set `TMS_RETAIN_CPU_BACKUP=1` before process startup to enable the same policy,
 including for preload mode. Retention needs CUDA, MUSA, MLU or ROCm 7+ and can consume host RAM
 equal to the backed-up allocations. While enabled, `get_cpu_backup` continues
 to expose the retained backup after resume. Without retention on CUDA, MUSA, MLU or ROCm 7+,
-`get_cpu_backup` is only valid while allocations are paused.
+`get_cpu_backup` for mutable (`backup_policy="every_pause"`) allocations is only valid while
+paused; `backup_policy="first_pause"` CPU backups stay retained across resume until freed.
 
-The retention policy is consulted on resume. Setting it to `False` does not eagerly free
-backups for active allocations; they are released by a later non-retaining
-resume, when the allocation is freed, or when the process exits.
+The resume-time release policy applies only to mutable (`backup_policy="every_pause"`) CPU backups; `backup_policy="first_pause"` CPU backups always stay retained across `resume()` until the allocation is freed. Setting `retain_cpu_backup` to `False` does not eagerly free active mutable backups; they are released on a later non-retaining `resume()`, when the allocation is freed, or when the process exits.
+
+### Direct Disk Backup and `backup_policy="first_pause"`
+
+Pass `enable_disk_backup=True` (mutually exclusive with `enable_cpu_backup=True`) for Linux CUDA `O_DIRECT` disk offload, and set `backup_policy="first_pause"` (default `"every_pause"`) on CPU or disk regions for frozen weights so only the first `pause()` writes the backup while later pauses skip redundant copies:
+
+```python
+torch_memory_saver.set_disk_backup_dir("/mnt/nvme/tms_spill")
+
+with torch_memory_saver.region(tag="frozen", enable_disk_backup=True, backup_policy="first_pause"):
+    frozen_weights = torch.empty((1024, 1024), device="cuda")
+```
+
+- `enable_cpu_backup` and `enable_disk_backup` are mutually exclusive, `cpu_backup_backend` requires `enable_cpu_backup=True`, and `backup_policy="first_pause"` requires `enable_cpu_backup=True` or `enable_disk_backup=True`.
+- `backup_policy="first_pause"` regions must exit before `pause()`, allocate inside a dedicated `MemPool` per `region()` call (group frozen weights into a single `region()` block to avoid per-call pool fragmentation), and require PyTorch `>= 2.8.0` in `hook_mode="torch"` (unsupported on XPU, MUSA, MLU, and ROCm `< 7.0`).
+- `enable_disk_backup=True`: on Linux CUDA, strictly requires a non-`tmpfs`/`ramfs` filesystem supporting `O_DIRECT` (page-aligned `>= 4 KB` direct I/O; no buffered fallback on Linux CUDA). Configure a directory first via `set_disk_backup_dir(path)` or `TMS_DISK_BACKUP_DIR`; placement is process-wide immutable once configured. Spill files are created as anonymous unlinked file descriptors (`O_DIRECT | O_CLOEXEC` on Linux CUDA; `O_CLOEXEC` buffered on ROCm 7.0+, MUSA, and MLU), released on `resume()` for mutable allocations or `free()` for `backup_policy="first_pause"`, and automatically reclaimed by the kernel on any process exit (including crashes or `SIGKILL`) with no manual spill-directory cleanup needed. On ROCm 7.0+, MUSA, and MLU, it uses buffered `pread`/`pwrite` with a pinned staging buffer (defaulting to `/tmp`, configurable via `set_disk_backup_dir()` / `TMS_DISK_BACKUP_DIR`); unsupported on XPU and ROCm `< 7.0`.
+- On CUDA with PyTorch runtime allocator-settings support, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (or `PYTORCH_ALLOC_CONF`) is suspended process-wide inside `region()` and `cuda_graph()` scopes and restored on exit while preserving other allocator settings, so allocations before and after TMS scopes keep using expandable segments.
 
 ### Hook Modes
 
 There are two hook modes:
 
-* **preload**: Use `LD_PRELOAD` to hook CUDA's malloc and free API to change allocation behavior.
-* **torch**: Use torch's custom allocator API to change allocation behavior.
+* **preload**: Use `LD_PRELOAD` (set before process launch, or via `configure_subprocess()` for child processes) to hook `cudaMalloc` and `cudaFree`. Required if you use `torch_memory_saver.cuda_graph(...)`.
+* **torch**: Use PyTorch's `CUDAPluggableAllocator` at runtime (no `LD_PRELOAD` required), without pauseable `cuda_graph(...)` support.
 
-The mode can be chosen by:
+Choose the mode before first use (initializing the saver locks its `hook_mode`):
 
 ```python
 torch_memory_saver.hook_mode = "torch"
 ```
+
+- `preload` and `torch` load separate native binaries with independent C++ state; use distinct `TorchMemorySaver()` instances when mixing both modes in one process.
+- Multiple `TorchMemorySaver()` instances configured with the same `hook_mode` share one process-wide C++ singleton and global `tag` namespace (`pause(tag)` / `pause()` acts across that `hook_mode` singleton), so independent components sharing a `hook_mode` should use distinct `tag` names and avoid parameterless `pause()`.
 
 ### Example of RL with CUDA Graph
 
