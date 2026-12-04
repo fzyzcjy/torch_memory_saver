@@ -110,6 +110,10 @@ The retention policy is consulted on resume. Setting it to `False` does not eage
 backups for active allocations; they are released by a later non-retaining
 resume, when the allocation is freed, or when the process exits.
 
+### CUDA Expandable Segments
+
+On CUDA with PyTorch runtime allocator-settings support, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (or `PYTORCH_ALLOC_CONF`) is suspended process-wide inside `region()` and `cuda_graph()` scopes and restored on exit while preserving other allocator settings, so allocations before and after TMS scopes keep using expandable segments.
+
 ### Hook Modes
 
 There are two hook modes:
