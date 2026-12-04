@@ -7,8 +7,9 @@ import subprocess
 import sys
 import traceback
 import torch
+from torch.torch_version import TorchVersion
 import torch_memory_saver
-from torch_memory_saver.testing_utils import get_device_module, is_musa, is_xpu
+from torch_memory_saver.testing_utils import get_device_module, is_mlu, is_musa, is_xpu
 from torch_memory_saver.utils import change_env
 
 from examples import (
@@ -18,6 +19,7 @@ from examples import (
     rocm_vmm_adjacent_host_register,
     cpu_backup,
     disk_backup,
+    expandable_segments,
     rl_example,
     multi_device,
     multi_device_torch_mode,
@@ -31,6 +33,13 @@ from examples import (
 # XPU only supports hook_mode='torch'; MUSA supports both hook modes.
 _IS_XPU = is_xpu()
 _IS_MUSA = is_musa()
+_IS_CUDA = (
+    torch.version.cuda is not None
+    and torch.version.hip is None
+    and not _IS_XPU
+    and not _IS_MUSA
+    and not is_mlu()
+)
 _IS_LUPINE = os.environ.get("TMS_TEST_LUPINE") == "1"
 _HOOK_MODES = ["torch"] if _IS_XPU else ["preload", "torch"]
 
@@ -251,6 +260,25 @@ def test_nested_region():
         change_env("TMS_INIT_ENABLE_CPU_BACKUP", "1")
     ):
         _test_core(nested_region.run, hook_mode="preload")
+
+
+if _IS_CUDA:
+    _EXPANDABLE_ALLOC_CONF = "max_split_size_mb:64,garbage_collection_threshold:0.7,roundup_power2_divisions:[2:4,4:8],expandable_segments:True"
+
+    @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+    def test_expandable_segments(hook_mode):
+        with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
+            _test_core(expandable_segments.run, hook_mode=hook_mode)
+
+    if TorchVersion(str(torch.__version__)) >= (2, 9, 0):
+        def test_expandable_segments_pytorch_alloc_conf(monkeypatch):
+            monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+            monkeypatch.setenv("PYTORCH_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF)
+            _test_core(expandable_segments.run, hook_mode="torch")
+
+    def test_expandable_segments_cuda_graph():
+        with change_env("PYTORCH_CUDA_ALLOC_CONF", _EXPANDABLE_ALLOC_CONF):
+            _test_core(expandable_segments.run_cuda_graph, hook_mode="preload")
 
 
 def _test_core(fn, hook_mode):

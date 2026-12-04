@@ -4,6 +4,8 @@ import ctypes
 import numpy as np
 import logging
 import os
+import re
+import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from typing import Literal, Optional
@@ -17,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 _TAG_DEFAULT = "default"
 CpuBackupBackend = Literal["mmap", "pinned"]
+_EXPANDABLE_SEGMENTS_LOCK = threading.Lock()
+_expandable_guard_depth = 0
+_expandable_restore_conf: Optional[str] = None
 
 
 class TorchMemorySaver:
@@ -246,14 +251,15 @@ class _TorchMemorySaverImpl:
             device,
         )
         mem_pool = self._mem_pools[key]
-        with self._device_module.use_mem_pool(mem_pool):
-            with self._with_region_config(
-                tag=tag,
-                enable_cpu_backup=enable_cpu_backup,
-                enable_disk_backup=enable_disk_backup,
-                cpu_backup_backend=cpu_backup_backend,
-            ):
-                yield
+        with _suspend_cuda_expandable_segments():
+            with self._device_module.use_mem_pool(mem_pool):
+                with self._with_region_config(
+                    tag=tag,
+                    enable_cpu_backup=enable_cpu_backup,
+                    enable_disk_backup=enable_disk_backup,
+                    cpu_backup_backend=cpu_backup_backend,
+                ):
+                    yield
 
     def _current_device(self) -> int:
         return self._device_module.current_device()
@@ -272,13 +278,15 @@ class _TorchMemorySaverImpl:
         assert self._hook_mode == "preload", "Only hook_mode=preload supports pauseable CUDA Graph currently"
         if is_mlu():
             _sanity_checks()
-        with self._device_module.graph(cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode):
-            with self._with_region_config(
-                tag=tag,
-                enable_cpu_backup=enable_cpu_backup,
-                cpu_backup_backend=cpu_backup_backend,
-            ):
-                yield
+        self._current_device()
+        with _suspend_cuda_expandable_segments():
+            with self._device_module.graph(cuda_graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode):
+                with self._with_region_config(
+                    tag=tag,
+                    enable_cpu_backup=enable_cpu_backup,
+                    cpu_backup_backend=cpu_backup_backend,
+                ):
+                    yield
 
     @contextmanager
     def _with_region_config(
@@ -454,14 +462,75 @@ class _TorchMemorySaverImpl:
         assert ans.stride() == x.stride(), f"{ans.stride()=} {x.stride()=}"
         return ans
 
+def _get_cuda_expandable_setter():
+    if is_mlu() or is_musa() or is_xpu() or getattr(getattr(torch, "version", None), "hip", None):
+        return None
+    cuda_mem = getattr(getattr(torch, "cuda", None), "memory", None)
+    if not callable(getattr(cuda_mem, "_snapshot", None)):
+        return None
+    setter = getattr(getattr(torch, "_C", None), "_accelerator_setAllocatorSettings", None)
+    if callable(setter):
+        return setter
+    setter = getattr(cuda_mem, "_set_allocator_settings", None)
+    return setter if callable(setter) else None
+
+
+def _disable_expandable_in_conf(conf: str) -> str:
+    updated, count = re.subn(
+        r"(?<![A-Za-z0-9_])expandable_segments\s*:\s*[^,\]]+",
+        "expandable_segments:False",
+        conf,
+        flags=re.IGNORECASE,
+    )
+    if count:
+        return updated
+    return f"{conf},expandable_segments:False" if conf else "expandable_segments:False"
+
+
+@contextmanager
+def _suspend_cuda_expandable_segments():
+    global _expandable_guard_depth, _expandable_restore_conf
+
+    setter = _get_cuda_expandable_setter()
+    if setter is None:
+        yield
+        return
+
+    with _EXPANDABLE_SEGMENTS_LOCK:
+        if _expandable_guard_depth == 0:
+            settings = torch.cuda.memory._snapshot()["allocator_settings"]
+            if settings["expandable_segments"]:
+                # PyTorch records last_allocator_settings_ (from env or runtime setter) under this key.
+                orig_conf = (settings.get("PYTORCH_CUDA_ALLOC_CONF") or "").strip()
+                setter(_disable_expandable_in_conf(orig_conf))
+                _expandable_restore_conf = orig_conf or "expandable_segments:True"
+            else:
+                _expandable_restore_conf = None
+        _expandable_guard_depth += 1
+
+    try:
+        yield
+    finally:
+        with _EXPANDABLE_SEGMENTS_LOCK:
+            _expandable_guard_depth -= 1
+            if _expandable_guard_depth == 0 and _expandable_restore_conf is not None:
+                restore_conf = _expandable_restore_conf
+                _expandable_restore_conf = None
+                setter(restore_conf)
+
+
 def _sanity_checks():
     if is_mlu():
         expandable_segments = torch.mlu.memory._snapshot()["allocator_settings"]["expandable_segments"]
+    elif _get_cuda_expandable_setter() is not None:
+        return
     else:
-        alloc_confs = ["PYTORCH_CUDA_ALLOC_CONF"]
+        alloc_confs = ["PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"]
         if is_musa():
             alloc_confs.append("PYTORCH_MUSA_ALLOC_CONF")
-        expandable_segments = any("expandable_segments:True" in os.environ.get(name, "") for name in alloc_confs)
+        expandable_segments = any(
+            "expandable_segments:True" in os.environ.get(name, "") for name in alloc_confs
+        )
     if expandable_segments:
         raise RuntimeError(
             "TorchMemorySaver is disabled for the current process because expandable_segments is not supported yet."
