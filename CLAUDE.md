@@ -5,6 +5,10 @@
 - Keep each pull request focused. Split unrelated behavior fixes, mechanical renames or moves, formatting, and tooling changes into separate pull requests. If feature work depends on a general prerequisite fix, add its regression test and land it first.
 - Keep diffs minimal: do not change unrelated whitespace, indentation, names, or unaffected backend paths. Keep backend-specific fixes scoped to that backend and validate them there.
 
+## Pull requests
+
+- Every pull request description must state the concrete problem encountered in actual use that motivated the change. Do not submit a pull request without such a problem.
+
 ## Design and invariants
 
 - Treat impossible internal states and invalid lifecycle calls as programmer errors: assert or fail fast instead of adding recoverable error plumbing. For explicitly recoverable runtime failures, propagate the error and preserve the promised recovery contract.
