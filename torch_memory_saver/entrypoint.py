@@ -189,13 +189,19 @@ class _TorchMemorySaverImpl:
         self._mem_pools = defaultdict(
             lambda: self._device_module.MemPool(allocator=self._hook_util.get_allocator())
         )
-        if self._is_musa:
-            import threading
 
-            # MusaMemPool.use() temporarily replaces the process-global
-            # empty_cache, so overlapping disable() scopes are unsupported.
-            self._musa_disable_lock = threading.Lock()
-            self._musa_region_depth_local = threading.local()
+        self._musa_legacy_mempool = False
+        if self._is_musa:
+            from .musa_pool import musa_requires_mempool_workaround
+
+            self._musa_legacy_mempool = musa_requires_mempool_workaround()
+            if self._musa_legacy_mempool:
+                import threading
+
+                # MusaMemPool.use() temporarily replaces the process-global
+                # empty_cache, so overlapping disable() scopes are unsupported.
+                self._musa_disable_lock = threading.Lock()
+                self._musa_region_depth_local = threading.local()
 
         _sanity_checks()
         if torch.version.hip or self._is_xpu:
@@ -205,7 +211,7 @@ class _TorchMemorySaverImpl:
 
     @property
     def _musa_region_depth(self) -> int:
-        """region() nesting depth on the calling thread (MUSA only)."""
+        """region() nesting depth on the calling thread (torch_musa < 2.9.1 only)."""
         return getattr(self._musa_region_depth_local, "value", 0)
 
     @_musa_region_depth.setter
@@ -304,15 +310,15 @@ class _TorchMemorySaverImpl:
             enable_disk_backup=enable_disk_backup,
         )
 
-        if self._is_musa:
-            # Track nesting on MUSA so disable() rejects a region-enclosed scope instead of nesting two MemPool scopes.
+        if self._musa_legacy_mempool:
+            # Track nesting on torch_musa < 2.9.1 so disable() rejects a region-enclosed scope instead of nesting two MemPool scopes.
             musa_region_depth = self._musa_region_depth
         try:
-            if self._is_musa:
+            if self._musa_legacy_mempool:
                 self._musa_region_depth = musa_region_depth + 1
             yield
         finally:
-            if self._is_musa:
+            if self._musa_legacy_mempool:
                 self._musa_region_depth = musa_region_depth
             assert cdll.tms_get_interesting_region()
             assert cdll.tms_get_enable_cpu_backup() == enable_cpu_backup
@@ -337,7 +343,7 @@ class _TorchMemorySaverImpl:
                 "TorchMemorySaver.disable() is not supported on Intel XPU. "
                 "Allocate outside a region() instead of using disable()."
             )
-        if self._is_musa:
+        if self._musa_legacy_mempool:
             with self._musa_disable(dispose_mem_pool_after_use):
                 yield
             return
@@ -358,7 +364,7 @@ class _TorchMemorySaverImpl:
 
     @contextmanager
     def _musa_disable(self, dispose_mem_pool_after_use: bool = True):
-        """disable() on MUSA, where the pool needs an explicit release and
+        """disable() on torch_musa < 2.9.1, where the pool needs an explicit release and
         MusaMemPool.use() temporarily replaces the process-global empty_cache."""
         from .musa_pool import MusaMemPool
 

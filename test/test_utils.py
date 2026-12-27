@@ -219,25 +219,123 @@ def test_cpu_backup_backend_rejects_mmap_on_rocm(monkeypatch):
 
 if utils.is_musa():
     # Defined only on MUSA so other backends do not collect MUSA-only skips.
+    from torch_memory_saver import musa_pool
 
-    def test_disable_rejects_region_nesting():
-        tms = TorchMemorySaver()
-        tms.hook_mode = "torch"
-        with tms.region():
-            with pytest.raises(RuntimeError, match="inside a region"):
-                with tms.disable():
-                    pass
+    @pytest.mark.parametrize(
+        "musa",
+        [
+            SimpleNamespace(__version__="2.7.1"),
+            SimpleNamespace(__version__="2.9.0.post1+ea46892"),
+            SimpleNamespace(__version__=""),
+            SimpleNamespace(__version__="unknown"),
+            SimpleNamespace(),
+            None,
+        ],
+        ids=["2.7.1", "2.9.0.post1", "empty", "unparseable", "no_version", "no_musa"],
+    )
+    def test_musa_requires_mempool_workaround_legacy(monkeypatch, musa):
+        monkeypatch.setattr(musa_pool, "torch", _fake_torch(musa=musa))
 
-    def test_disable_rejects_nested_disable(monkeypatch):
-        monkeypatch.setenv("TMS_INIT_ENABLE", "1")
-        tms = TorchMemorySaver()
-        tms.hook_mode = "torch"
-        tms._ensure_initialized()
-        tms._impl._binary_wrapper.cdll.tms_set_interesting_region(True)
-        with tms.disable():
-            with pytest.raises(RuntimeError, match="cannot be nested"):
-                with tms.disable():
-                    pass
+        assert musa_pool.musa_requires_mempool_workaround() is True
+
+    @pytest.mark.parametrize(
+        "version",
+        ["2.9.1", "2.9.1.post1+4c646b6", "2.9.1.post2-rc2", "2.13.0.post1+be2118c"],
+    )
+    def test_musa_requires_mempool_workaround_fixed(monkeypatch, version):
+        monkeypatch.setattr(musa_pool, "torch", _fake_torch(musa=SimpleNamespace(__version__=version)))
+
+        assert musa_pool.musa_requires_mempool_workaround() is False
+
+    def test_musa_mempool_use_shims_and_restores_torchada_empty_cache(monkeypatch):
+        from contextlib import nullcontext
+
+        calls = []
+
+        def orig_empty_cache():
+            calls.append("orig")
+
+        class _SyncedModule:
+            # Mirrors torchada's bidirectional attribute sync between torch.musa and torch.cuda.
+            def __init__(self, **attrs):
+                object.__setattr__(self, "_peer", None)
+                self.__dict__.update(attrs)
+
+            def __setattr__(self, name, value):
+                object.__setattr__(self, name, value)
+                peer = object.__getattribute__(self, "_peer")
+                if peer is not None:
+                    object.__setattr__(peer, name, value)
+
+        fake_musa = _SyncedModule(
+            MemPool=lambda *a, **k: SimpleNamespace(id=(0, 1), allocator=None),
+            current_device=lambda: 0,
+            use_mem_pool=lambda pool: nullcontext(),
+            empty_cache=orig_empty_cache,
+        )
+        fake_cuda = _SyncedModule(empty_cache=orig_empty_cache)
+        object.__setattr__(fake_musa, "_peer", fake_cuda)
+        object.__setattr__(fake_cuda, "_peer", fake_musa)
+        fake_accelerator = SimpleNamespace(empty_cache=orig_empty_cache)
+        fake_torch = _fake_torch(musa=fake_musa)
+        fake_torch.cuda = fake_cuda
+        fake_torch.accelerator = fake_accelerator
+        monkeypatch.setattr(musa_pool, "torch", fake_torch)
+
+        pool = musa_pool.MusaMemPool()
+        assert fake_musa.empty_cache is orig_empty_cache
+        assert fake_cuda.empty_cache is orig_empty_cache
+        assert fake_accelerator.empty_cache is orig_empty_cache
+        with pool.use():
+            assert fake_musa.empty_cache is not orig_empty_cache
+            assert fake_cuda.empty_cache is not orig_empty_cache
+            assert fake_accelerator.empty_cache is not orig_empty_cache
+            fake_musa.empty_cache()
+            fake_cuda.empty_cache()
+            fake_accelerator.empty_cache()
+            assert calls == []
+
+        assert fake_musa.empty_cache is orig_empty_cache
+        assert fake_cuda.empty_cache is orig_empty_cache
+        assert fake_accelerator.empty_cache is orig_empty_cache
+        fake_musa.empty_cache()
+        fake_cuda.empty_cache()
+        fake_accelerator.empty_cache()
+        assert len(calls) == 3
+
+        calls.clear()
+        with pytest.raises(RuntimeError, match="boom"):
+            with pool.use():
+                assert fake_musa.empty_cache is not orig_empty_cache
+                assert fake_cuda.empty_cache is not orig_empty_cache
+                assert fake_accelerator.empty_cache is not orig_empty_cache
+                raise RuntimeError("boom")
+
+        assert fake_musa.empty_cache is orig_empty_cache
+        assert fake_cuda.empty_cache is orig_empty_cache
+        assert fake_accelerator.empty_cache is orig_empty_cache
+
+    if musa_pool.musa_requires_mempool_workaround():
+        # torch_musa < 2.9.1 disable() rejects nested MemPool scopes.
+
+        def test_disable_rejects_region_nesting():
+            tms = TorchMemorySaver()
+            tms.hook_mode = "torch"
+            with tms.region():
+                with pytest.raises(RuntimeError, match="inside a region"):
+                    with tms.disable():
+                        pass
+
+        def test_disable_rejects_nested_disable(monkeypatch):
+            monkeypatch.setenv("TMS_INIT_ENABLE", "1")
+            tms = TorchMemorySaver()
+            tms.hook_mode = "torch"
+            tms._ensure_initialized()
+            tms._impl._binary_wrapper.cdll.tms_set_interesting_region(True)
+            with tms.disable():
+                with pytest.raises(RuntimeError, match="cannot be nested"):
+                    with tms.disable():
+                        pass
 
     def test_preload_binary_is_unsuffixed():
         try:

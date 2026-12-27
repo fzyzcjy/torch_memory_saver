@@ -7,6 +7,7 @@ from typing import List
 import torch
 from torch_memory_saver import torch_memory_saver
 from torch_memory_saver.testing_utils import get_and_print_gpu_memory, get_device, get_device_module
+from torch_memory_saver.musa_pool import musa_requires_mempool_workaround
 
 
 def run(hook_mode: str):
@@ -58,8 +59,8 @@ def run(hook_mode: str):
     mem_after_resume = get_and_print_gpu_memory("After resume")
     delta_expect = mem_after_forward_pass - mem_after_pause
     delta_actual = mem_after_resume - mem_after_exit_disable
-    if device == "musa":
-        # The MUSA disable release also drops the forward-pass cache, so resume
+    if device == "musa" and musa_requires_mempool_workaround():
+        # The torch_musa < 2.9.1 disable release also drops the forward-pass cache, so resume
         # only re-maps the active model weights.
         expected_remap = sum(weight.nbytes for weight in model_weights)
         assert expected_remap - 200 * 1024 ** 2 < delta_actual < expected_remap + 200 * 1024 ** 2

@@ -1,14 +1,7 @@
-"""MUSA MemPool wrapper for torch_musa < 2.9.1.post2-rc2.
+"""MUSA MemPool wrapper for torch_musa < 2.9.1.
 
-Before torch_musa 2.9.1.post2-rc2, ``MemPool`` has no destructor that calls
-``releasePool``. A dropped pool therefore keeps its cached blocks in
-``graph_pools``, and ``empty_cache()`` cannot free them. This wrapper keeps the
-underlying pool alive, records the devices it was used on, and releases it
-explicitly after the scope, followed by ``empty_cache()``.
-
-torch_musa 2.9.1.post2-rc2+ releases the pool in ``MemPool``'s destructor, so
-this wrapper should be deleted (and the device module's ``MemPool`` used
-directly) once the minimum supported torch_musa version reaches that release.
+torch_musa 2.9.1+ releases MemPool in ~MemPool and allows empty_cache() while
+a pool is active, so it uses torch.musa.MemPool directly.
 """
 
 import re
@@ -17,33 +10,25 @@ from contextlib import contextmanager
 import torch
 
 
-# First torch_musa release where MemPool::~MemPool calls releasePool.
-_POOL_RELEASE_FIXED = (2, 9, 1, 2, 2)
+_MUSA_MEMPOOL_FIXED = (2, 9, 1)
 
 
 def _musa_version_key(version: str):
-    """Return (major, minor, patch, post, rc) for a torch_musa version string."""
+    """Return (major, minor, patch) for a torch_musa version string."""
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
     if match is None:
         return None
-    post_match = re.search(r"\.post(\d+)", version)
-    post = int(post_match.group(1)) if post_match is not None else 0
-    # A plain release sorts after its release candidates; 99 means "no rc".
-    rc_match = re.search(r"rc(\d+)", version, re.IGNORECASE)
-    rc = int(rc_match.group(1)) if rc_match is not None else 99
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)), post, rc)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
-def _needs_explicit_release() -> bool:
+def musa_requires_mempool_workaround() -> bool:
+    """True on torch_musa < 2.9.1 (or unparseable versions)."""
     musa = getattr(torch, "musa", None)
-    version = getattr(musa, "__version__", "") if musa is not None else ""
-    key = _musa_version_key(version)
+    version = getattr(musa, "__version__", None) if musa is not None else None
+    key = _musa_version_key(version) if isinstance(version, str) else None
     if key is None:
         return True
-    return key < _POOL_RELEASE_FIXED
-
-
-_NEEDS_EXPLICIT_RELEASE = _needs_explicit_release()
+    return key < _MUSA_MEMPOOL_FIXED
 
 
 class MusaMemPool:
@@ -70,35 +55,39 @@ class MusaMemPool:
     def use(self):
         assert self._pool is not None, "MusaMemPool already released"
         self._devices.add(torch.musa.current_device())
-        # torch_musa raises "captures_underway.empty() INTERNAL ASSERT FAILED"
-        # in empty_cache() while a MemPool is active (use_mem_pool records a
-        # capture). Callers such as slime call empty_cache() inside disable(),
-        # so neutralize it for the scope; an uncaught error would kill the
-        # worker. release() calls the real empty_cache() after this scope.
+        # Older torch_musa aborts in empty_cache() while a MemPool is active.
+        # Save originals first: torchada syncs writes between torch.musa and
+        # torch.cuda, and binds torch.accelerator.empty_cache directly.
         saved = []
-        for module_name in ("musa", "cuda"):
+        for module_name in ("musa", "cuda", "accelerator"):
             module = getattr(torch, module_name, None)
             if module is not None and hasattr(module, "empty_cache"):
                 saved.append((module, module.empty_cache))
-                module.empty_cache = lambda *a, **k: None
+
+        def _noop_empty_cache(*args, **kwargs):
+            return None
+
+        for module, _ in saved:
+            if module.empty_cache is not _noop_empty_cache:
+                module.empty_cache = _noop_empty_cache
         try:
             with torch.musa.use_mem_pool(self._pool):
                 yield
         finally:
             for module, fn in saved:
-                module.empty_cache = fn
+                if module.empty_cache is not fn:
+                    module.empty_cache = fn
 
     def release(self) -> None:
         if self._released:
             return
         self._released = True
-        if _NEEDS_EXPLICIT_RELEASE:
-            release_pool = getattr(
-                getattr(torch.musa, "_MUSAC", None), "_musa_releasePool", None
-            )
-            if release_pool is not None:
-                for device in self._devices:
-                    release_pool(device, self.id)
+        release_pool = getattr(
+            getattr(torch.musa, "_MUSAC", None), "_musa_releasePool", None
+        )
+        if release_pool is not None:
+            for device in self._devices:
+                release_pool(device, self.id)
         self._pool = None
         try:
             torch.musa.empty_cache()
